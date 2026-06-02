@@ -1,0 +1,1705 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
+  <meta name="apple-mobile-web-app-capable" content="yes"/>
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+  <meta name="apple-mobile-web-app-title" content="RepMemo"/>
+  <meta name="theme-color" content="#0b0b13"/>
+  <title>RepMemo</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/htm/3.1.1/htm.umd.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #0b0b13; font-family: -apple-system, 'Helvetica Neue', sans-serif; color: #eceaf8; -webkit-tap-highlight-color: transparent; overscroll-behavior: none; }
+    input, select, textarea { font-family: inherit; -webkit-appearance: none; }
+    ::-webkit-scrollbar { width: 3px; }
+    ::-webkit-scrollbar-thumb { background: #27273f; border-radius: 3px; }
+  </style>
+</head>
+<body>
+<div id="root">
+  <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;gap:10px">
+    <div style="font-size:30px;font-weight:800;color:#7b6ef6">RepMemo</div>
+    <div style="color:#7070a0;font-size:14px">Chargement...</div>
+  </div>
+</div>
+
+<script>
+// ─── globals ────────────────────────────────────────────────
+const html = htm.bind(React.createElement);
+const { useState, useEffect, useRef, useMemo, useContext, createContext } = React;
+
+window.onerror = function(msg, src, line, col) {
+  document.getElementById('root').innerHTML =
+    '<div style="padding:24px;color:#f87171;font-size:13px;line-height:1.8;background:#0b0b13;min-height:100vh">' +
+    '<div style="font-size:18px;font-weight:700;margin-bottom:12px">❌ Erreur</div>' +
+    '<div style="background:#1f1f35;border-radius:10px;padding:12px;word-break:break-all;margin-bottom:8px">' + msg + '</div>' +
+    '<div>Ligne ' + line + ' · Col ' + col + '</div>' +
+    '</div>';
+  return true;
+};
+
+// ─── storage ────────────────────────────────────────────────
+window.storage = {
+  get(k) {
+    return new Promise((res, rej) => {
+      const v = localStorage.getItem(k);
+      v !== null ? res({ value: v }) : rej('nf');
+    });
+  },
+  set(k, v) {
+    return new Promise(res => { localStorage.setItem(k, v); res({ key: k, value: v }); });
+  },
+  delete(k) {
+    return new Promise(res => { localStorage.removeItem(k); res({ key: k }); });
+  }
+};
+
+const DB = {
+  async get(k, d) {
+    try { const r = await window.storage.get(k); return JSON.parse(r.value); }
+    catch { return d; }
+  },
+  async set(k, v) {
+    try { await window.storage.set(k, JSON.stringify(v)); } catch {}
+  }
+};
+
+// ─── cloud sync (coaching) ──────────────────────────────────
+const SB_URL = 'https://lsfhkwcgzxmsyqazduav.supabase.co';
+const SB_KEY = 'sb_publishable_fDTSi_v9J3WjIi-d1vc6CA_0ZWQxYfd';
+const Cloud = {
+  enabled: () => SB_URL.indexOf('supabase.co') > -1 && SB_KEY.length > 10,
+  async push(clientId, clientName, payload) {
+    if (!Cloud.enabled()) return { ok: false, err: 'non configuré' };
+    try {
+      const res = await fetch(SB_URL + '/rest/v1/client_state', {
+        method: 'POST',
+        headers: {
+          'apikey': SB_KEY,
+          'Authorization': 'Bearer ' + SB_KEY,
+          'Content-Type': 'application/json',
+          'Prefer': 'resolution=merge-duplicates,return=minimal'
+        },
+        body: JSON.stringify({ client_id: clientId, client_name: clientName, payload, updated_at: new Date().toISOString() })
+      });
+      if (!res.ok) { const t = await res.text(); return { ok: false, err: 'HTTP ' + res.status + ' ' + t }; }
+      return { ok: true };
+    } catch (e) { return { ok: false, err: String(e) }; }
+  }
+};
+
+// ─── utils ──────────────────────────────────────────────────
+const uid = () => Math.random().toString(36).slice(2, 9);
+const nowISO = () => new Date().toISOString();
+const today = () => new Date().toISOString().split('T')[0];
+const fmtDate = d => new Date(d).toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: '2-digit' });
+const fmtS = d => new Date(d).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' });
+const fmtFull = d => new Date(d).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
+const oneRM = (w, r) => r <= 1 ? +w : Math.round(+w * (1 + +r / 30));
+const beep = () => {
+  try {
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    [0, .18, .36].forEach(t => {
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.connect(g); g.connect(ac.destination);
+      o.frequency.value = 880;
+      g.gain.setValueAtTime(.3, ac.currentTime + t);
+      g.gain.exponentialRampToValueAtTime(.001, ac.currentTime + t + .15);
+      o.start(ac.currentTime + t); o.stop(ac.currentTime + t + .15);
+    });
+  } catch {}
+};
+
+// ─── theme ──────────────────────────────────────────────────
+const ThemeCtx = createContext(null);
+const useC = () => useContext(ThemeCtx);
+const DARK = { bg:'#0b0b13', surface:'#111119', card:'#17172b', card2:'#1f1f35', border:'#27273f', accent:'#7b6ef6', aGlow:'rgba(123,110,246,.2)', green:'#34d399', amber:'#fbbf24', red:'#f87171', text:'#eceaf8', muted:'#7070a0' };
+const LIGHT = { bg:'#f4f4fb', surface:'#fff', card:'#fff', card2:'#ededfc', border:'#d4d4f0', accent:'#6b5ef5', aGlow:'rgba(107,94,245,.12)', green:'#059669', amber:'#d97706', red:'#dc2626', text:'#111128', muted:'#8080b0' };
+
+const card = C => ({ background: C.card, borderRadius: 16, padding: 16, border: '1px solid ' + C.border });
+const btnS = (C, bg, col) => ({ background: bg || C.accent, color: col || '#fff', border: 'none', borderRadius: 12, padding: '12px 20px', cursor: 'pointer', fontWeight: 700, fontSize: 15, width: '100%', display: 'block' });
+const inpS = C => ({ background: C.card2, color: C.text, border: '1px solid ' + C.border, borderRadius: 10, padding: '10px 14px', fontSize: 15, outline: 'none', width: '100%', boxSizing: 'border-box' });
+const tagS = (C, col) => ({ background: (col || C.accent) + '25', color: col || C.accent, borderRadius: 8, padding: '3px 10px', fontSize: 12, fontWeight: 600, display: 'inline-block' });
+const chipS = C => ({ background: 'rgba(255,255,255,.07)', color: C.muted, borderRadius: 6, padding: '2px 8px', fontSize: 11, fontWeight: 500, display: 'inline-block' });
+
+// ─── data ───────────────────────────────────────────────────
+const MUSCLES = ['Pectoraux','Dos','Epaules','Biceps','Triceps','Jambes','Fessiers','Abdos','Cardio','Autre'];
+const ICONS = ['💪','🔗','🦵','🏋️','⬆️','⬇️','🔥','⚡','🎯','🏆','💥','🧠'];
+const REST_OPT = [{ l: '30s', v: 30 }, { l: '1min', v: 60 }, { l: '90s', v: 90 }, { l: '2min', v: 120 }, { l: '3min', v: 180 }];
+const MEASURES = [
+  { key: 'brasD', label: 'Bras D (contracté)' }, { key: 'brasG', label: 'Bras G (contracté)' },
+  { key: 'brasLong', label: 'Bras long du corps' }, { key: 'avantBras', label: 'Avant-bras (contracté)' },
+  { key: 'avantBrasR', label: 'Avant-bras (repos)' }, { key: 'abdo', label: 'Abdominaux' },
+  { key: 'pec', label: 'Pectoraux' }, { key: 'epaule', label: 'Épaules' },
+  { key: 'cuisse', label: 'Cuisse' }, { key: 'fesses', label: 'Fesses' }
+];
+const LEVELS = [
+  { min:0, max:5, name:'Rookie', icon:'🌱', col:'#6ee7b7' },
+  { min:5, max:20, name:'Débutant', icon:'💪', col:'#60a5fa' },
+  { min:20, max:50, name:'Intermédiaire', icon:'⚡', col:'#a78bfa' },
+  { min:50, max:100, name:'Avancé', icon:'🔥', col:'#f97316' },
+  { min:100, max:9999, name:'Elite', icon:'🏆', col:'#fbbf24' }
+];
+const getLevel = n => LEVELS.find(l => n >= l.min && n < l.max) || LEVELS[LEVELS.length - 1];
+
+const SEED_EX = [
+  { id:'e1', name:'Developpe couche', muscleGroup:'Pectoraux', notes:'', bilateral:false, goalWeight:null, createdAt:nowISO() },
+  { id:'e2', name:'Squat barre', muscleGroup:'Jambes', notes:'', bilateral:false, goalWeight:null, createdAt:nowISO() },
+  { id:'e3', name:'Tractions', muscleGroup:'Dos', notes:'Prise large', bilateral:false, goalWeight:null, createdAt:nowISO() },
+  { id:'e4', name:'Developpe militaire', muscleGroup:'Epaules', notes:'', bilateral:false, goalWeight:null, createdAt:nowISO() },
+  { id:'e5', name:'Curl biceps', muscleGroup:'Biceps', notes:'', bilateral:true, goalWeight:null, createdAt:nowISO() },
+  { id:'e6', name:'Dips', muscleGroup:'Triceps', notes:'', bilateral:false, goalWeight:null, createdAt:nowISO() },
+  { id:'e7', name:'Rowing barre', muscleGroup:'Dos', notes:'', bilateral:false, goalWeight:null, createdAt:nowISO() },
+  { id:'e8', name:'Elevations laterales', muscleGroup:'Epaules', notes:'Sans elan', bilateral:true, goalWeight:null, createdAt:nowISO() },
+  { id:'e9', name:'Leg press', muscleGroup:'Jambes', notes:'', bilateral:false, goalWeight:null, createdAt:nowISO() },
+  { id:'e10', name:'Deadlift', muscleGroup:'Dos', notes:'', bilateral:false, goalWeight:null, createdAt:nowISO() }
+];
+const SEED_TPL = [
+  { id:'t1', name:'Push', icon:'💪', exerciseIds:['e1','e4','e8','e6'] },
+  { id:'t2', name:'Pull', icon:'🔗', exerciseIds:['e3','e7','e5'] },
+  { id:'t3', name:'Legs', icon:'🦵', exerciseIds:['e2','e9','e10'] },
+  { id:'t4', name:'Full Body', icon:'🏋️', exerciseIds:['e2','e1','e7','e4'] }
+];
+
+// ─── shared components ───────────────────────────────────────
+function BackBar({ title, onBack, right }) {
+  const C = useC();
+  return html`
+    <div style=${{ display:'flex', alignItems:'center', gap:10 }}>
+      <button onClick=${onBack} style=${{ background:'none', border:'none', color:C.muted, cursor:'pointer', fontSize:28, padding:0, lineHeight:1 }}>‹</button>
+      <h2 style=${{ margin:0, fontSize:18, fontWeight:800, flex:1, color:C.text }}>${title}</h2>
+      ${right || null}
+    </div>
+  `;
+}
+
+function ConfirmDel({ onConfirm, label }) {
+  const C = useC();
+  const [c, setC] = useState(false);
+  if (c) return html`
+    <div style=${{ display:'flex', gap:8, alignItems:'center' }}>
+      <span style=${{ fontSize:12, color:C.muted }}>Confirmer ?</span>
+      <button onClick=${onConfirm} style=${{ background:C.red, border:'none', borderRadius:8, padding:'5px 12px', color:'#fff', cursor:'pointer', fontSize:13, fontWeight:700 }}>Oui</button>
+      <button onClick=${() => setC(false)} style=${{ background:C.card2, border:'1px solid '+C.border, borderRadius:8, padding:'5px 12px', color:C.muted, cursor:'pointer', fontSize:13 }}>Non</button>
+    </div>
+  `;
+  return html`<button onClick=${() => setC(true)} style=${{ background:'none', border:'none', color:C.red, cursor:'pointer', fontSize:13, fontWeight:600 }}>${label || 'Supprimer'}</button>`;
+}
+
+function PhotoThumb({ id }) {
+  const C = useC();
+  const [src, setSrc] = useState(null);
+  useEffect(() => { DB.get('rm:ph:' + id, null).then(setSrc); }, [id]);
+  if (src) return html`<img src=${src} style=${{ width:44, height:44, borderRadius:8, objectFit:'cover', flexShrink:0 }} alt="" />`;
+  return html`<div style=${{ width:44, height:44, borderRadius:8, background:C.card2, flexShrink:0 }}></div>`;
+}
+
+function RestTimer({ onDone, ds }) {
+  const C = useC();
+  const secs0 = ds || 90;
+  const [secs, setSecs] = useState(secs0);
+  const [paused, setPaused] = useState(false);
+  const fired = useRef(false);
+  useEffect(() => {
+    if (paused) return;
+    if (secs <= 0) { if (!fired.current) { fired.current = true; beep(); setTimeout(onDone, 400); } return; }
+    const t = setTimeout(() => setSecs(s => s - 1), 1000);
+    return () => clearTimeout(t);
+  }, [secs, paused]);
+  const m = Math.floor(secs / 60), s = secs % 60;
+  const pct = Math.max(0, (secs0 - secs) / secs0 * 100);
+  const col = secs <= 10 ? C.red : C.accent;
+  return html`
+    <div style=${{ position:'fixed', bottom:73, left:'50%', transform:'translateX(-50%)', width:'calc(100% - 32px)', maxWidth:448, background:C.surface, border:'1px solid ' + col + '88', borderRadius:16, padding:'10px 14px', display:'flex', alignItems:'center', gap:12, zIndex:200 }}>
+      <div style=${{ position:'absolute', bottom:0, left:0, right:0, height:3, borderRadius:'0 0 16px 16px', background:C.card2, overflow:'hidden' }}>
+        <div style=${{ height:'100%', background:col, width:pct+'%', transition:'width 1s linear' }}></div>
+      </div>
+      <div style=${{ fontWeight:800, fontSize:30, color:col, minWidth:58, fontFamily:'monospace' }}>${m}:${s < 10 ? '0' + s : s}</div>
+      <div style=${{ flex:1 }}>
+        <div style=${{ fontSize:11, color:C.muted, marginBottom:5 }}>Temps de repos</div>
+        <div style=${{ display:'flex', gap:6 }}>
+          <button onClick=${() => setSecs(s => Math.max(0, s - 15))} style=${{ background:C.card2, border:'1px solid '+C.border, borderRadius:8, padding:'4px 10px', color:C.text, cursor:'pointer', fontSize:12 }}>-15s</button>
+          <button onClick=${() => setSecs(s => s + 15)} style=${{ background:C.card2, border:'1px solid '+C.border, borderRadius:8, padding:'4px 10px', color:C.text, cursor:'pointer', fontSize:12 }}>+15s</button>
+          <button onClick=${() => setPaused(p => !p)} style=${{ background:C.card2, border:'1px solid '+C.border, borderRadius:8, padding:'4px 10px', color:C.text, cursor:'pointer', fontSize:14 }}>${paused ? '▶' : '⏸'}</button>
+        </div>
+      </div>
+      <button onClick=${onDone} style=${{ background:'none', border:'none', color:C.muted, cursor:'pointer', fontSize:22, padding:4 }}>✕</button>
+    </div>
+  `;
+}
+
+function ExTimer() {
+  const C = useC();
+  const [running, setRunning] = useState(false);
+  const [secs, setSecs] = useState(0);
+  const iv = useRef(null);
+  const toggle = () => {
+    if (running) { clearInterval(iv.current); setRunning(false); }
+    else { iv.current = setInterval(() => setSecs(s => s + 1), 1000); setRunning(true); }
+  };
+  const reset = () => { clearInterval(iv.current); setRunning(false); setSecs(0); };
+  useEffect(() => () => clearInterval(iv.current), []);
+  const m = Math.floor(secs / 60), s = secs % 60;
+  return html`
+    <div style=${{ display:'flex', alignItems:'center', gap:6 }}>
+      <button onClick=${toggle} style=${{ background:running ? C.aGlow : C.card2, border:'1px solid '+(running ? C.accent : C.border), borderRadius:8, padding:'4px 10px', color:running ? C.accent : C.muted, cursor:'pointer', fontSize:12, fontWeight:600, display:'flex', alignItems:'center', gap:5 }}>
+        ${running ? '⏸' : '⏱'}
+        ${secs > 0 ? ' ' + m + ':' + (s < 10 ? '0' + s : s) : (!running ? ' Chrono' : null)}
+      </button>
+      ${secs > 0 && !running ? html`<button onClick=${reset} style=${{ background:'none', border:'none', color:C.muted, cursor:'pointer', fontSize:12 }}>✕</button>` : null}
+    </div>
+  `;
+}
+
+// Simple SVG line chart
+function SvgLine({ data, color, h = 130 }) {
+  const C = useC();
+  if (!data || data.length < 2) return null;
+  const vals = data.map(d => d.v);
+  const min = Math.min(...vals), max = Math.max(...vals);
+  const range = (max - min) || 1;
+  const W = 300, H = h - 30;
+  const pts = data.map((d, i) => {
+    const x = 10 + (i / (data.length - 1)) * (W - 20);
+    const y = 10 + (1 - (d.v - min) / range) * (H - 20);
+    return x + ',' + y;
+  }).join(' ');
+  return html`
+    <div style=${{ width:'100%', overflowX:'hidden' }}>
+      <svg viewBox=${'0 0 ' + W + ' ' + H} style=${{ width:'100%', height:h+'px' }}>
+        <polyline points=${pts} fill="none" stroke=${color} strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
+        ${data.map((d, i) => {
+          const x = 10 + (i / (data.length - 1)) * (W - 20);
+          const y = 10 + (1 - (d.v - min) / range) * (H - 20);
+          return html`<circle key=${i} cx=${x} cy=${y} r="3" fill=${color} />`;
+        })}
+        ${data.map((d, i) => {
+          const x = 10 + (i / (data.length - 1)) * (W - 20);
+          return html`<text key=${i} x=${x} y=${H - 2} textAnchor="middle" fontSize="9" fill=${C.muted}>${d.d}</text>`;
+        })}
+      </svg>
+    </div>
+  `;
+}
+
+// ─── ROOT ────────────────────────────────────────────────────
+function RepMemo() {
+  const [mode, setMode] = useState('dark');
+  const C = mode === 'dark' ? DARK : LIGHT;
+  const [tab, setTab] = useState('workout');
+  const [exs, setExs] = useState([]);
+  const [wos, setWos] = useState([]);
+  const [tpls, setTpls] = useState([]);
+  const [wts, setWts] = useState([]);
+  const [msrs, setMsrs] = useState([]);
+  const [aWo, setAWo] = useState(null);
+  const [rt, setRt] = useState(90);
+  const [ready, setReady] = useState(false);
+  const [clientName, setClientName] = useState('');
+  const [clientId, setClientId] = useState('');
+  const [syncSt, setSyncSt] = useState('idle');
+  const [program, setProgram] = useState(null);
+  const syncTimer = useRef(null);
+
+  useEffect(() => {
+    Promise.all([
+      DB.get('rm:ex', SEED_EX), DB.get('rm:wo', []), DB.get('rm:tpl', SEED_TPL),
+      DB.get('rm:wt', []), DB.get('rm:msrs', []), DB.get('rm:mode', 'dark'), DB.get('rm:rt', 90),
+      DB.get('rm:cname', ''), DB.get('rm:cid', '')
+    ]).then(([a, b, c, d, e, m, r, cn, ci]) => {
+      let id = ci;
+      if (!id) { id = 'c_' + uid() + uid(); DB.set('rm:cid', id); }
+      setExs(a); setWos(b); setTpls(c); setWts(d); setMsrs(e); setMode(m); setRt(r); setClientName(cn); setClientId(id); setReady(true);
+    });
+  }, []);
+
+  useEffect(() => { if (ready) DB.set('rm:ex', exs); }, [exs, ready]);
+  useEffect(() => { if (ready) DB.set('rm:wo', wos); }, [wos, ready]);
+  useEffect(() => { if (ready) DB.set('rm:tpl', tpls); }, [tpls, ready]);
+  useEffect(() => { if (ready) DB.set('rm:wt', wts); }, [wts, ready]);
+  useEffect(() => { if (ready) DB.set('rm:msrs', msrs); }, [msrs, ready]);
+  useEffect(() => { if (ready) DB.set('rm:mode', mode); }, [mode, ready]);
+  useEffect(() => { if (ready) DB.set('rm:rt', rt); }, [rt, ready]);
+  useEffect(() => { if (ready) DB.set('rm:cname', clientName); }, [clientName, ready]);
+
+  useEffect(() => {
+    if (!ready || !clientId || !clientName.trim() || !Cloud.enabled()) return;
+    setSyncSt('pending');
+    clearTimeout(syncTimer.current);
+    syncTimer.current = setTimeout(async () => {
+      const r = await Cloud.push(clientId, clientName.trim(), { exs, wos, tpls, wts, msrs });
+      setSyncSt(r.ok ? 'ok' : 'err');
+    }, 1500);
+    return () => clearTimeout(syncTimer.current);
+  }, [exs, wos, tpls, wts, msrs, clientName, clientId, ready]);
+
+  const fetchProgram = async () => {
+    if (!clientId || !Cloud.enabled()) return;
+    try {
+      const res = await fetch(SB_URL + '/rest/v1/client_state?select=program&client_id=eq.' + encodeURIComponent(clientId), {
+        headers: { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + SB_KEY }
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data[0] && data[0].program) setProgram(data[0].program);
+    } catch (e) {}
+  };
+  useEffect(() => { if (ready && clientId) fetchProgram(); }, [ready, clientId]);
+
+  const lastPerf = exId => {
+    const hs = [...wos].filter(w => w.exercises.some(e => e.exerciseId === exId)).sort((a, b) => new Date(b.date) - new Date(a.date));
+    if (!hs.length) return [];
+    const ex = hs[0].exercises.find(e => e.exerciseId === exId);
+    return ex ? ex.sets : [];
+  };
+
+  const bestWeight = exId => {
+    let best = 0;
+    wos.forEach(w => {
+      const ex = w.exercises.find(e => e.exerciseId === exId);
+      if (ex) ex.sets.forEach(s => { if (+s.weight > best) best = +s.weight; });
+    });
+    return best;
+  };
+
+  if (!ready) return html`
+    <div style=${{ display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', height:'100vh', gap:10 }}>
+      <div style=${{ fontSize:30, fontWeight:800, color:'#7b6ef6' }}>RepMemo</div>
+      <div style=${{ color:'#7070a0', fontSize:14 }}>Chargement...</div>
+    </div>
+  `;
+
+  const toggleMode = () => setMode(m => m === 'dark' ? 'light' : 'dark');
+  const ctx = { exs, setExs, wos, setWos, tpls, setTpls, wts, setWts, msrs, setMsrs, aWo, setAWo, lastPerf, bestWeight, mode, toggleMode, rt, setRt, clientName, setClientName, clientId, syncSt, program, fetchProgram };
+  const tabs = [['workout', '🏋️', 'Séance'], ['exercises', '📋', 'Exercices'], ['progress', '📈', 'Progression'], ['weight', '⚖️', 'Poids'], ['coaching', '👤', 'Coaching']];
+
+  return html`
+    <${ThemeCtx.Provider} value=${C}>
+      <div style=${{ background:C.bg, minHeight:'100vh', maxWidth:480, margin:'0 auto', fontFamily:"-apple-system, 'Helvetica Neue', sans-serif", color:C.text }}>
+        <style dangerouslySetInnerHTML=${{ __html: 'input:focus,textarea:focus,select:focus{outline:2px solid ' + C.accent + '!important}' }}></style>
+        <div style=${{ paddingBottom:72, minHeight:'100vh' }}>
+          ${tab === 'workout'   ? html`<${WorkoutTab}   ...${ctx} />` : null}
+          ${tab === 'exercises' ? html`<${ExercisesTab} ...${ctx} />` : null}
+          ${tab === 'progress'  ? html`<${ProgressTab}  ...${ctx} />` : null}
+          ${tab === 'weight'    ? html`<${WeightTab}    ...${ctx} />` : null}
+          ${tab === 'coaching'  ? html`<${CoachingTab}  ...${ctx} />` : null}
+        </div>
+        <nav style=${{ position:'fixed', bottom:0, left:'50%', transform:'translateX(-50%)', width:'100%', maxWidth:480, background:C.surface, borderTop:'1px solid '+C.border, display:'flex', zIndex:100 }}>
+          ${tabs.map(([id, ico, lbl]) => html`
+            <button key=${id} onClick=${() => setTab(id)} style=${{ flex:1, padding:'10px 0 12px', background:'none', border:'none', cursor:'pointer', display:'flex', flexDirection:'column', alignItems:'center', gap:3, color:tab === id ? C.accent : C.muted }}>
+              <span style=${{ fontSize:21 }}>${ico}</span>
+              <span style=${{ fontSize:10, fontWeight:tab === id ? 700 : 400 }}>${lbl}</span>
+            </button>
+          `)}
+        </nav>
+      </div>
+    <//>
+  `;
+}
+
+// ─── WORKOUT ─────────────────────────────────────────────────
+function WorkoutTab({ exs, setExs, wos, setWos, tpls, setTpls, aWo, setAWo, lastPerf, bestWeight, mode, toggleMode, rt, setRt, program, fetchProgram }) {
+  const C = useC();
+  const [view, setView] = useState(() => aWo ? 'active' : 'home');
+  const [summary, setSummary] = useState(null);
+  const [selWo, setSelWo] = useState(null);
+  const [showAdd, setShowAdd] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [showRest, setShowRest] = useState(false);
+  const [search, setSearch] = useState('');
+  const [tplForm, setTplForm] = useState({ name: '', icon: '💪', exerciseIds: [] });
+  const [editTpl, setEditTpl] = useState(null);
+  const t0 = useRef(null);
+
+  useEffect(() => { if (aWo && view === 'home') setView('active'); }, [aWo]);
+
+  useEffect(() => {
+    if (view !== 'active') return;
+    const iv = setInterval(() => {
+      if (t0.current) setElapsed(Math.round((Date.now() - t0.current) / 60000));
+    }, 10000);
+    return () => clearInterval(iv);
+  }, [view]);
+
+  const mkEx = exId => {
+    const ex = exs.find(e => e.id === exId);
+    const lp = lastPerf(exId);
+    const dw = lp[0] ? lp[0].weight : 0;
+    return {
+      id: uid(), exerciseId: exId, exerciseName: ex ? ex.name : '?', bilateral: ex ? !!ex.bilateral : false,
+      sets: Array.from({ length: Math.max(lp.length || 0, 3) }, (_, i) => ({
+        id: uid(), weight: lp[i] ? lp[i].weight : dw, reps: lp[i] ? String(lp[i].reps) : '', completed: false, note: ''
+      }))
+    };
+  };
+
+  const startWo = (name, ids) => {
+    t0.current = Date.now(); setElapsed(0);
+    setAWo({ id: uid(), name, date: nowISO(), notes: '', exercises: (ids || []).map(mkEx) });
+    setView('active');
+  };
+
+  const startPrescribed = pw => {
+    const newExs = [];
+    const wexs = (pw.exercises || []).filter(pe => pe.name && pe.name.trim()).map(pe => {
+      const nm = pe.name.trim();
+      let ex = exs.find(e => e.name.trim().toLowerCase() === nm.toLowerCase()) || newExs.find(e => e.name.toLowerCase() === nm.toLowerCase());
+      if (!ex) { ex = { id: uid(), name: nm, muscleGroup: 'Autre', notes: '', bilateral: false, goalWeight: null, createdAt: nowISO() }; newExs.push(ex); }
+      const nSets = Math.max(1, parseInt(pe.sets) || 1);
+      const tw = (pe.weight !== undefined && pe.weight !== null) ? String(pe.weight) : '';
+      const tr = (pe.reps !== undefined && pe.reps !== null) ? String(pe.reps) : '';
+      return {
+        id: uid(), exerciseId: ex.id, exerciseName: ex.name, bilateral: !!ex.bilateral,
+        sets: Array.from({ length: nSets }, () => ({ id: uid(), weight: tw, reps: tr, completed: false, note: '', targW: tw, targR: tr }))
+      };
+    });
+    if (newExs.length) setExs(p => [...p, ...newExs]);
+    t0.current = Date.now(); setElapsed(0);
+    setAWo({ id: uid(), name: pw.name || 'Séance coach', date: nowISO(), notes: '', exercises: wexs });
+    setView('active');
+  };
+
+  const addEx = exId => { setAWo(p => ({ ...p, exercises: [...p.exercises, mkEx(exId)] })); setShowAdd(false); };
+
+  const updSet = (ei, si, f, v) => setAWo(p => ({
+    ...p,
+    exercises: p.exercises.map((ex, i) => i !== ei ? ex : {
+      ...ex, sets: ex.sets.map((s, j) => j !== si ? s : { ...s, [f]: v })
+    })
+  }));
+
+  const togSet = (ei, si) => {
+    setAWo(p => ({
+      ...p,
+      exercises: p.exercises.map((ex, i) => i !== ei ? ex : {
+        ...ex, sets: ex.sets.map((s, j) => j !== si ? s : { ...s, completed: !s.completed })
+      })
+    }));
+    setShowRest(true);
+  };
+
+  const delSet = (ei, si) => setAWo(p => ({
+    ...p,
+    exercises: p.exercises.map((ex, i) => i !== ei ? ex : { ...ex, sets: ex.sets.filter((_, j) => j !== si) })
+  }));
+
+  const addSet = ei => setAWo(p => {
+    const es = [...p.exercises];
+    const last = es[ei].sets[es[ei].sets.length - 1];
+    es[ei] = { ...es[ei], sets: [...es[ei].sets, { id: uid(), weight: last ? last.weight : 0, reps: '', completed: false, note: '' }] };
+    return { ...p, exercises: es };
+  });
+
+  const delEx = ei => setAWo(p => ({ ...p, exercises: p.exercises.filter((_, i) => i !== ei) }));
+
+  const moveEx = (ei, dir) => setAWo(p => {
+    const es = [...p.exercises];
+    const ni = ei + dir;
+    if (ni < 0 || ni >= es.length) return p;
+    [es[ei], es[ni]] = [es[ni], es[ei]];
+    return { ...p, exercises: es };
+  });
+
+  const finish = () => {
+    const dur = t0.current ? Math.round((Date.now() - t0.current) / 60000) : 0;
+    const recs = [];
+    const done = {
+      ...aWo, date: nowISO(), duration: dur, isCompleted: true,
+      exercises: aWo.exercises.map(ex => {
+        const pb = bestWeight(ex.exerciseId);
+        const sets = ex.sets.filter(s => +s.weight > 0 && +s.reps > 0);
+        sets.forEach(s => { if (+s.weight > pb) recs.push(ex.exerciseName + ' : ' + s.weight + ' kg 🔥'); });
+        return { ...ex, sets };
+      }).filter(ex => ex.sets.length > 0)
+    };
+    let ts = 0, tv = 0;
+    done.exercises.forEach(ex => ex.sets.forEach(s => { ts++; tv += (+s.weight || 0) * (+s.reps || 0); }));
+    setWos(prev => [...prev, done]); setAWo(null); setShowRest(false);
+    setSummary({ name: done.name, dur, exCnt: done.exercises.length, ts, tv: Math.round(tv), recs });
+    setView('summary');
+  };
+
+  const saveTpl = () => {
+    if (!tplForm.name.trim() || !tplForm.exerciseIds.length) return;
+    if (editTpl) setTpls(p => p.map(t => t.id === editTpl ? { ...t, ...tplForm } : t));
+    else setTpls(p => [...p, { id: uid(), ...tplForm }]);
+    setTplForm({ name: '', icon: '💪', exerciseIds: [] }); setEditTpl(null); setView('pick');
+  };
+
+  const delTpl = id => setTpls(p => p.filter(t => t.id !== id));
+  const togTplEx = exId => setTplForm(f => ({
+    ...f,
+    exerciseIds: f.exerciseIds.includes(exId)
+      ? f.exerciseIds.filter(i => i !== exId)
+      : [...f.exerciseIds, exId]
+  }));
+
+  // Template form
+  if (view === 'tpl-form') return html`
+    <div style=${{ padding:16, paddingTop:24 }}>
+      <${BackBar} title=${editTpl ? 'Modifier' : 'Nouveau modèle'} onBack=${() => { setView('pick'); setTplForm({ name:'', icon:'💪', exerciseIds:[] }); setEditTpl(null); }} />
+      <div style=${{ display:'flex', flexDirection:'column', gap:14, marginTop:16 }}>
+        <div>
+          <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:6, fontWeight:600 }}>Nom</label>
+          <input style=${inpS(C)} placeholder="Push, Upper..." value=${tplForm.name} onInput=${e => setTplForm(f => ({ ...f, name: e.target.value }))} autoFocus />
+        </div>
+        <div>
+          <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:8, fontWeight:600 }}>Icône</label>
+          <div style=${{ display:'flex', flexWrap:'wrap', gap:8 }}>
+            ${ICONS.map(ico => html`
+              <button key=${ico} onClick=${() => setTplForm(f => ({ ...f, icon: ico }))} style=${{ fontSize:22, background:tplForm.icon === ico ? C.aGlow : 'none', border:'1px solid '+(tplForm.icon === ico ? C.accent : C.border), borderRadius:10, width:44, height:44, cursor:'pointer' }}>${ico}</button>
+            `)}
+          </div>
+        </div>
+        <div>
+          <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:8, fontWeight:600 }}>Exercices (${tplForm.exerciseIds.length})</label>
+          <div style=${{ maxHeight:260, overflowY:'auto', display:'flex', flexDirection:'column', gap:6 }}>
+            ${exs.map(ex => {
+              const sel = tplForm.exerciseIds.includes(ex.id);
+              return html`
+                <button key=${ex.id} onClick=${() => togTplEx(ex.id)} style=${{ background:sel ? C.aGlow : C.card2, border:'1px solid '+(sel ? C.accent : C.border), borderRadius:10, padding:'10px 12px', cursor:'pointer', textAlign:'left', color:C.text, display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                  <div>
+                    <div style=${{ fontWeight:600, fontSize:13 }}>${ex.name}</div>
+                    <div style=${{ color:C.muted, fontSize:11 }}>${ex.muscleGroup}</div>
+                  </div>
+                  <span style=${{ fontSize:18, color:sel ? C.accent : C.border }}>${sel ? '✓' : '+'}</span>
+                </button>
+              `;
+            })}
+          </div>
+        </div>
+        <button style=${btnS(C)} onClick=${saveTpl} disabled=${!tplForm.name.trim() || !tplForm.exerciseIds.length}>${editTpl ? 'Enregistrer' : 'Créer le modèle'}</button>
+      </div>
+    </div>
+  `;
+
+  // Workout detail
+  if (view === 'wo-detail' && selWo) {
+    const tv = selWo.exercises.reduce((a, ex) => a + ex.sets.reduce((b, s) => b + (+s.weight || 0) * (+s.reps || 0), 0), 0);
+    const ts = selWo.exercises.reduce((a, ex) => a + ex.sets.length, 0);
+    return html`
+      <div style=${{ padding:16, paddingTop:24 }}>
+        <${BackBar} title="Récapitulatif" onBack=${() => setView('home')} right=${html`<${ConfirmDel} onConfirm=${() => { setWos(p => p.filter(w => w.id !== selWo.id)); setView('home'); }} label="🗑" />`} />
+        <div style=${{ ...card(C), marginTop:16, marginBottom:12, padding:14 }}>
+          <div style=${{ fontWeight:800, fontSize:17, marginBottom:2 }}>${selWo.name}</div>
+          <div style=${{ color:C.muted, fontSize:13, marginBottom:12, textTransform:'capitalize' }}>${fmtFull(selWo.date)}</div>
+          <div style=${{ display:'grid', gridTemplateColumns:'1fr 1fr 1fr', gap:8 }}>
+            ${[['⏱️', (selWo.duration || 0) + 'min'], ['🔄', ts + ' séries'], ['📊', Math.round(tv).toLocaleString('fr') + ' kg']].map(([ico, val]) => html`
+              <div key=${val} style=${{ textAlign:'center', background:C.card2, borderRadius:10, padding:'8px 4px' }}>
+                <div style=${{ fontSize:18 }}>${ico}</div>
+                <div style=${{ fontWeight:700, fontSize:13, marginTop:2, color:C.accent }}>${val}</div>
+              </div>
+            `)}
+          </div>
+        </div>
+        <button style=${{ ...btnS(C, C.aGlow, C.accent), border:'1px solid '+C.accent+'44', marginBottom:12 }} onClick=${() => startWo(selWo.name, selWo.exercises.map(e => e.exerciseId))}>🔁 Refaire cette séance</button>
+        ${selWo.exercises.map((ex, ei) => {
+          const best = ex.sets.reduce((a, s) => +s.weight > a ? +s.weight : a, 0);
+          const rm = ex.sets.reduce((b, s) => { const v = oneRM(s.weight, s.reps); return v > b ? v : b; }, 0);
+          return html`
+            <div key=${ei} style=${{ ...card(C), marginBottom:10 }}>
+              <div style=${{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:10 }}>
+                <div style=${{ fontWeight:700, fontSize:15 }}>${ex.exerciseName}</div>
+                <div style=${{ display:'flex', gap:5 }}>
+                  ${best > 0 ? html`<span style=${tagS(C, C.amber)}>${best} kg</span>` : null}
+                  ${rm > 0 ? html`<span style=${tagS(C, C.accent)}>1RM ~${rm} kg</span>` : null}
+                </div>
+              </div>
+              ${ex.sets.map((s, si) => html`
+                <div key=${si} style=${{ display:'grid', gridTemplateColumns:'20px 1fr 1fr 1fr', gap:4, marginBottom:3, alignItems:'center' }}>
+                  <div style=${{ textAlign:'center', fontSize:11, color:C.muted }}>${si + 1}</div>
+                  <div style=${{ textAlign:'center', background:C.card2, borderRadius:6, padding:'5px 2px', fontSize:13, fontWeight:700 }}>${s.weight} kg</div>
+                  <div style=${{ textAlign:'center', background:C.card2, borderRadius:6, padding:'5px 2px', fontSize:13 }}>${s.reps} reps</div>
+                  <div style=${{ textAlign:'center', fontSize:12, color:C.muted }}>${((+s.weight || 0) * (+s.reps || 0)).toLocaleString('fr')} kg</div>
+                </div>
+              `)}
+            </div>
+          `;
+        })}
+      </div>
+    `;
+  }
+
+  // Summary
+  if (view === 'summary' && summary) return html`
+    <div style=${{ padding:16, paddingTop:24 }}>
+      <div style=${{ textAlign:'center', marginBottom:24 }}>
+        <div style=${{ fontSize:52, marginBottom:8 }}>🎉</div>
+        <h2 style=${{ margin:0, fontSize:22, fontWeight:800 }}>Séance terminée !</h2>
+        <div style=${{ color:C.muted, fontSize:14, marginTop:4 }}>${summary.name}</div>
+      </div>
+      <div style=${{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:10, marginBottom:16 }}>
+        ${[['⏱️','Durée',summary.dur+' min'],['🏋️','Exercices',summary.exCnt],['🔄','Séries',summary.ts],['📊','Volume',summary.tv.toLocaleString('fr')+' kg']].map(([ico, lbl, val]) => html`
+          <div key=${lbl} style=${{ ...card(C), textAlign:'center', padding:14 }}>
+            <div style=${{ fontSize:24, marginBottom:4 }}>${ico}</div>
+            <div style=${{ fontSize:20, fontWeight:800, color:C.accent }}>${val}</div>
+            <div style=${{ fontSize:12, color:C.muted, marginTop:2 }}>${lbl}</div>
+          </div>
+        `)}
+      </div>
+      ${summary.recs.length > 0 ? html`
+        <div style=${{ ...card(C), background:C.green+'18', border:'1px solid '+C.green+'44', marginBottom:16 }}>
+          <div style=${{ fontWeight:700, color:C.green, marginBottom:8 }}>🏆 Nouveaux records</div>
+          ${summary.recs.map((r, i) => html`<div key=${i} style=${{ color:C.text, fontSize:14, marginBottom:3 }}>• ${r}</div>`)}
+        </div>
+      ` : null}
+      <button style=${btnS(C)} onClick=${() => setView('home')}>Retour</button>
+    </div>
+  `;
+
+  // Pick template
+  if (view === 'pick') return html`
+    <div style=${{ padding:16, paddingTop:24 }}>
+      <${BackBar} title="Nouvelle séance" onBack=${() => setView('home')} />
+      <div style=${{ ...card(C), marginTop:16, marginBottom:16, cursor:'pointer', borderColor:C.accent+'55' }} onClick=${() => startWo('Séance libre', [])}>
+        <div style=${{ display:'flex', alignItems:'center', gap:12 }}>
+          <span style=${{ fontSize:28 }}>🔓</span>
+          <div>
+            <div style=${{ fontWeight:700, fontSize:15 }}>Séance libre</div>
+            <div style=${{ color:C.muted, fontSize:13 }}>Ajoute tes exercices librement</div>
+          </div>
+        </div>
+      </div>
+      <div style=${{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:8 }}>
+        <div style=${{ color:C.muted, fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase' }}>Modèles</div>
+        <button onClick=${() => { setTplForm({ name:'', icon:'💪', exerciseIds:[] }); setEditTpl(null); setView('tpl-form'); }} style=${{ background:C.card2, border:'1px solid '+C.border, borderRadius:8, padding:'5px 12px', color:C.accent, cursor:'pointer', fontSize:12, fontWeight:700 }}>+ Nouveau</button>
+      </div>
+      ${tpls.map(t => html`
+        <div key=${t.id} style=${{ ...card(C), marginBottom:8 }}>
+          <div style=${{ display:'flex', alignItems:'center', justifyContent:'space-between' }}>
+            <div style=${{ display:'flex', alignItems:'center', gap:12, flex:1, cursor:'pointer' }} onClick=${() => startWo(t.name, t.exerciseIds)}>
+              <span style=${{ fontSize:28 }}>${t.icon}</span>
+              <div>
+                <div style=${{ fontWeight:700, fontSize:15 }}>${t.name}</div>
+                <div style=${{ color:C.muted, fontSize:12, marginTop:2 }}>${t.exerciseIds.length} exercice${t.exerciseIds.length > 1 ? 's' : ''}</div>
+              </div>
+            </div>
+            <div style=${{ display:'flex', gap:8, alignItems:'center', flexShrink:0 }}>
+              <button onClick=${() => { setTplForm({ name:t.name, icon:t.icon, exerciseIds:[...t.exerciseIds] }); setEditTpl(t.id); setView('tpl-form'); }} style=${{ background:C.card2, border:'1px solid '+C.border, borderRadius:8, padding:'5px 10px', color:C.muted, cursor:'pointer', fontSize:12 }}>✏️</button>
+              <${ConfirmDel} onConfirm=${() => delTpl(t.id)} label="🗑" />
+            </div>
+          </div>
+          ${t.exerciseIds.length > 0 ? html`
+            <div style=${{ marginTop:8, display:'flex', gap:5, flexWrap:'wrap' }}>
+              ${t.exerciseIds.map(id => {
+                const ex = exs.find(e => e.id === id);
+                return ex ? html`<span key=${id} style=${chipS(C)}>${ex.name}</span>` : null;
+              })}
+            </div>
+          ` : null}
+        </div>
+      `)}
+    </div>
+  `;
+
+  // Active workout
+  if (view === 'active' && aWo) return html`
+    <div style=${{ padding:16, paddingTop:16 }}>
+      <div style=${{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:12 }}>
+        <div>
+          <h2 style=${{ margin:0, fontSize:18, fontWeight:800 }}>${aWo.name}</h2>
+          <div style=${{ color:C.muted, fontSize:13, marginTop:2 }}>⏱ ${elapsed} min</div>
+        </div>
+        <div style=${{ display:'flex', gap:8 }}>
+          <${ConfirmDel} onConfirm=${() => { setAWo(null); setShowRest(false); setView('home'); }} label="Abandonner" />
+          <button style=${{ ...btnS(C, C.green, '#000'), width:'auto', padding:'9px 18px', fontSize:14, borderRadius:10 }} onClick=${finish}>Terminer ✓</button>
+        </div>
+      </div>
+      <div style=${{ display:'flex', alignItems:'center', gap:6, marginBottom:14, flexWrap:'wrap' }}>
+        <span style=${{ fontSize:11, color:C.muted, fontWeight:600 }}>Repos :</span>
+        ${REST_OPT.map(o => html`
+          <button key=${o.v} onClick=${() => setRt(o.v)} style=${{ background:rt === o.v ? C.aGlow : 'none', border:'1px solid '+(rt === o.v ? C.accent : C.border), borderRadius:20, padding:'3px 10px', color:rt === o.v ? C.accent : C.muted, cursor:'pointer', fontSize:11, fontWeight:600 }}>${o.l}</button>
+        `)}
+      </div>
+      ${aWo.exercises.map((wex, ei) => {
+        const lp = lastPerf(wex.exerciseId);
+        const vol = wex.sets.filter(s => +s.weight > 0 && +s.reps > 0).reduce((a, s) => a + (+s.weight || 0) * (+s.reps || 0), 0);
+        return html`
+          <div key=${wex.id} style=${{ ...card(C), marginBottom:12 }}>
+            <div style=${{ display:'flex', justifyContent:'space-between', alignItems:'flex-start', marginBottom:8 }}>
+              <div style=${{ flex:1 }}>
+                <div style=${{ fontWeight:700, fontSize:15 }}>${wex.exerciseName}</div>
+                ${lp.length > 0 ? html`<div style=${{ color:C.muted, fontSize:12, marginTop:2 }}>Dernière : ${lp.map(s => s.weight + '×' + s.reps).join(' / ')}</div>` : null}
+                ${wex.sets[0] && (wex.sets[0].targW || wex.sets[0].targR) ? html`<div style=${{ color:C.accent, fontSize:12, marginTop:2 }}>🎯 Cible : ${wex.sets[0].targW || '?'} kg × ${wex.sets[0].targR || '?'}</div>` : null}
+              </div>
+              <div style=${{ display:'flex', gap:6, alignItems:'center' }}>
+                ${vol > 0 ? html`<span style=${tagS(C, C.amber)}>${vol.toLocaleString('fr')} kg</span>` : null}
+                <button onClick=${() => moveEx(ei, -1)} disabled=${ei === 0} style=${{ background:'none', border:'none', color:ei === 0 ? C.border : C.muted, cursor:ei === 0 ? 'default' : 'pointer', fontSize:14, padding:'0 2px' }}>▲</button>
+                <button onClick=${() => moveEx(ei, 1)} disabled=${ei === aWo.exercises.length - 1} style=${{ background:'none', border:'none', color:ei === aWo.exercises.length - 1 ? C.border : C.muted, cursor:'pointer', fontSize:14, padding:'0 2px' }}>▼</button>
+                <button onClick=${() => delEx(ei)} style=${{ background:'none', border:'none', color:C.muted, cursor:'pointer', fontSize:16, padding:0 }}>✕</button>
+              </div>
+            </div>
+            <div style=${{ marginBottom:8 }}><${ExTimer} /></div>
+            <div style=${{ display:'grid', gridTemplateColumns:'20px 1fr 1fr 36px 24px', gap:5, marginBottom:4 }}>
+              ${['#', 'kg', 'reps', '', ''].map((hd, i) => html`<div key=${i} style=${{ textAlign:'center', fontSize:11, color:C.muted, fontWeight:600 }}>${hd}</div>`)}
+            </div>
+            ${wex.sets.map((set, si) => html`
+              <div key=${set.id} style=${{ display:'grid', gridTemplateColumns:'20px 1fr 1fr 36px 24px', gap:5, marginBottom:6, alignItems:'center', opacity:set.completed ? 0.65 : 1, transition:'opacity .2s' }}>
+                <div style=${{ textAlign:'center', fontSize:12, color:C.muted, fontWeight:600 }}>${si + 1}</div>
+                <input type="number" inputMode="decimal" value=${set.weight} disabled=${set.completed} onInput=${e => updSet(ei, si, 'weight', e.target.value)} style=${{ ...inpS(C), textAlign:'center', padding:'8px 4px', fontSize:15, fontWeight:700 }} />
+                <input type="number" inputMode="numeric" placeholder="—" value=${set.reps} disabled=${set.completed} onInput=${e => updSet(ei, si, 'reps', e.target.value)} style=${{ ...inpS(C), textAlign:'center', padding:'8px 4px', fontSize:15 }} />
+                <button onClick=${() => togSet(ei, si)} style=${{ background:set.completed ? C.green : C.card2, border:'1px solid '+(set.completed ? C.green : C.border), color:set.completed ? '#000' : C.muted, borderRadius:10, width:36, height:36, cursor:'pointer', fontSize:14, flexShrink:0 }}>${set.completed ? '✓' : '○'}</button>
+                <button onClick=${() => delSet(ei, si)} style=${{ background:'none', border:'none', color:C.border, cursor:'pointer', fontSize:16, padding:0 }}>×</button>
+              </div>
+            `)}
+            <button onClick=${() => addSet(ei)} style=${{ marginTop:4, background:'none', border:'1px dashed '+C.border, borderRadius:10, padding:'7px', color:C.muted, cursor:'pointer', width:'100%', fontSize:13 }}>+ Série</button>
+          </div>
+        `;
+      })}
+      ${showAdd ? html`
+        <div style=${{ ...card(C), marginBottom:12 }}>
+          <div style=${{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:10 }}>
+            <div style=${{ fontWeight:700, fontSize:14 }}>Ajouter un exercice</div>
+            <button onClick=${() => setShowAdd(false)} style=${{ background:'none', border:'none', color:C.muted, cursor:'pointer', fontSize:18 }}>✕</button>
+          </div>
+          <div style=${{ maxHeight:260, overflowY:'auto', display:'flex', flexDirection:'column', gap:6 }}>
+            ${exs.map(ex => html`
+              <button key=${ex.id} onClick=${() => addEx(ex.id)} style=${{ background:C.card2, border:'1px solid '+C.border, borderRadius:10, padding:'10px 12px', cursor:'pointer', textAlign:'left', color:C.text, display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                <div>
+                  <div style=${{ fontWeight:600, fontSize:13 }}>${ex.name}</div>
+                  <div style=${{ color:C.muted, fontSize:11, marginTop:1 }}>${ex.muscleGroup}</div>
+                </div>
+                <span style=${{ color:C.accent, fontSize:20, fontWeight:700 }}>+</span>
+              </button>
+            `)}
+          </div>
+        </div>
+      ` : html`<button style=${{ ...btnS(C, C.card2, C.accent), border:'1px solid '+C.accent+'44', marginBottom:12 }} onClick=${() => setShowAdd(true)}>+ Ajouter un exercice</button>`}
+      <div style=${{ ...card(C), marginBottom:12 }}>
+        <label style=${{ display:'block', color:C.muted, fontSize:12, fontWeight:600, marginBottom:6 }}>📝 Note de séance</label>
+        <textarea rows="2" value=${aWo.notes || ''} onInput=${e => setAWo(p => ({ ...p, notes: e.target.value }))} style=${{ ...inpS(C), resize:'none', fontFamily:'inherit', fontSize:13 }} placeholder="Fatigue, bonne nuit, PR visé..."></textarea>
+      </div>
+      ${showRest ? html`<${RestTimer} onDone=${() => setShowRest(false)} ds=${rt} />` : null}
+    </div>
+  `;
+
+  // Home
+  const allR = [...wos].sort((a, b) => new Date(b.date) - new Date(a.date));
+  const lastWo = allR[0];
+  const recent = search
+    ? allR.filter(wo => wo.name.toLowerCase().includes(search.toLowerCase()) || wo.exercises.some(ex => ex.exerciseName.toLowerCase().includes(search.toLowerCase())))
+    : allR.slice(0, 15);
+
+  return html`
+    <div style=${{ padding:16, paddingTop:20 }}>
+      <div style=${{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:20 }}>
+        <div>
+          <h1 style=${{ margin:0, fontSize:26, fontWeight:800, letterSpacing:-0.5 }}>RepMemo<span style=${{ color:C.accent }}>.</span></h1>
+          <p style=${{ margin:'4px 0 0', color:C.muted, fontSize:14 }}>Prêt à s'entraîner ?</p>
+        </div>
+        <button onClick=${toggleMode} style=${{ background:C.card2, border:'1px solid '+C.border, borderRadius:10, padding:'8px 10px', cursor:'pointer', fontSize:16 }}>${mode === 'dark' ? '☀️' : '🌙'}</button>
+      </div>
+      <button style=${{ ...btnS(C), fontSize:17, padding:'16px', marginBottom:16 }} onClick=${() => setView('pick')}>Nouvelle séance 💪</button>
+      ${program && program.workouts && program.workouts.length > 0 ? html`
+        <div style=${{ marginBottom:20 }}>
+          <div style=${{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:8 }}>
+            <div style=${{ color:C.accent, fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase' }}>🎯 Programme du coach</div>
+            ${fetchProgram ? html`<button onClick=${fetchProgram} style=${{ background:'none', border:'none', color:C.muted, cursor:'pointer', fontSize:12 }}>🔄 Actualiser</button>` : null}
+          </div>
+          ${program.note ? html`<div style=${{ ...card(C), background:C.aGlow, border:'1px solid '+C.accent+'33', marginBottom:8, fontSize:13, fontStyle:'italic' }}>💬 ${program.note}</div>` : null}
+          ${program.workouts.map((pw, pi) => html`
+            <div key=${pi} style=${{ ...card(C), marginBottom:8, borderColor:C.accent+'44' }}>
+              <div style=${{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:8 }}>
+                <div style=${{ fontWeight:800, fontSize:15 }}>${pw.name}</div>
+                <button onClick=${() => startPrescribed(pw)} style=${{ ...btnS(C), width:'auto', padding:'7px 14px', fontSize:13, borderRadius:10 }}>Démarrer</button>
+              </div>
+              ${(pw.exercises || []).map((pe, pj) => html`
+                <div key=${pj} style=${{ display:'flex', justifyContent:'space-between', alignItems:'center', padding:'5px 0', borderTop:'1px solid '+C.border, fontSize:13 }}>
+                  <span style=${{ fontWeight:600 }}>${pe.name}</span>
+                  <span style=${{ color:C.muted }}>${(pe.sets || '?') + ' × ' + (pe.reps || '?') + (pe.weight ? ' @ ' + pe.weight + ' kg' : '')}</span>
+                </div>
+              `)}
+            </div>
+          `)}
+        </div>
+      ` : null}
+      ${!search && lastWo ? html`
+        <div style=${{ marginBottom:20 }}>
+          <div style=${{ color:C.muted, fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase', marginBottom:8 }}>Dernière séance</div>
+          <div style=${{ ...card(C), cursor:'pointer', borderColor:C.accent+'33' }} onClick=${() => { setSelWo(lastWo); setView('wo-detail'); }}>
+            <div style=${{ display:'flex', justifyContent:'space-between', alignItems:'flex-start', marginBottom:10 }}>
+              <div>
+                <div style=${{ fontWeight:800, fontSize:16 }}>${lastWo.name}</div>
+                <div style=${{ color:C.muted, fontSize:12, marginTop:2, textTransform:'capitalize' }}>${fmtFull(lastWo.date)}</div>
+              </div>
+              <span style=${{ color:C.accent, fontSize:20 }}>›</span>
+            </div>
+            ${lastWo.exercises.map((ex, ei) => {
+              const best = ex.sets.reduce((a, s) => +s.weight > a ? +s.weight : a, 0);
+              const totalReps = ex.sets.reduce((a, s) => a + (+s.reps || 0), 0);
+              return html`
+                <div key=${ei} style=${{ display:'flex', justifyContent:'space-between', alignItems:'center', padding:'6px 0', borderTop:'1px solid '+C.border }}>
+                  <div style=${{ fontSize:13, fontWeight:600 }}>${ex.exerciseName}</div>
+                  <div style=${{ display:'flex', gap:6, alignItems:'center' }}>
+                    <span style=${{ fontSize:12, color:C.muted }}>${ex.sets.length}×</span>
+                    ${best > 0 ? html`<span style=${tagS(C, C.amber)}>${best} kg</span>` : null}
+                    <span style=${{ fontSize:12, color:C.muted }}>${totalReps} reps</span>
+                  </div>
+                </div>
+              `;
+            })}
+          </div>
+        </div>
+      ` : null}
+      <div style=${{ marginBottom:12 }}>
+        <input style=${{ ...inpS(C), fontSize:14 }} placeholder="🔍 Rechercher..." value=${search} onInput=${e => setSearch(e.target.value)} />
+      </div>
+      ${recent.length > 0 ? html`
+        <div>
+          <div style=${{ color:C.muted, fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase', marginBottom:8 }}>Historique</div>
+          ${recent.map(wo => {
+            const vol = wo.exercises.reduce((a, ex) => a + ex.sets.reduce((b, s) => b + (+s.weight || 0) * (+s.reps || 0), 0), 0);
+            const sets = wo.exercises.reduce((a, ex) => a + ex.sets.length, 0);
+            return html`
+              <div key=${wo.id} style=${{ ...card(C), marginBottom:8, cursor:'pointer' }} onClick=${() => { setSelWo(wo); setView('wo-detail'); }}>
+                <div style=${{ display:'flex', justifyContent:'space-between', alignItems:'flex-start' }}>
+                  <div style=${{ flex:1 }}>
+                    <div style=${{ fontWeight:700, fontSize:15 }}>${wo.name}</div>
+                    <div style=${{ color:C.muted, fontSize:12, marginTop:2 }}>${fmtDate(wo.date)}</div>
+                  </div>
+                  <div style=${{ textAlign:'right', marginLeft:8 }}>
+                    <div style=${{ color:C.accent, fontWeight:700, fontSize:14 }}>${Math.round(vol).toLocaleString('fr')} kg</div>
+                    <div style=${{ color:C.muted, fontSize:12 }}>${sets} séries · ${wo.duration || 0} min</div>
+                  </div>
+                  <span style=${{ color:C.muted, fontSize:20, marginLeft:8 }}>›</span>
+                </div>
+                <div style=${{ marginTop:8, display:'flex', gap:5, flexWrap:'wrap' }}>
+                  ${wo.exercises.slice(0, 4).map(ex => html`<span key=${ex.id} style=${chipS(C)}>${ex.exerciseName}</span>`)}
+                  ${wo.exercises.length > 4 ? html`<span style=${chipS(C)}>+${wo.exercises.length - 4}</span>` : null}
+                </div>
+              </div>
+            `;
+          })}
+        </div>
+      ` : null}
+    </div>
+  `;
+}
+
+// ─── EXERCISES ───────────────────────────────────────────────
+function ExercisesTab({ exs, setExs, wos, lastPerf, bestWeight }) {
+  const C = useC();
+  const [view, setView] = useState('list');
+  const [sel, setSel] = useState(null);
+  const [filter, setFilter] = useState('');
+  const [form, setForm] = useState({ name: '', muscleGroup: 'Pectoraux', notes: '', bilateral: false, goalWeight: '' });
+  const [editing, setEditing] = useState(false);
+
+  const save = () => {
+    if (!form.name.trim()) return;
+    const data = { ...form, goalWeight: form.goalWeight ? +form.goalWeight : null };
+    if (editing && sel) {
+      setExs(p => p.map(e => e.id === sel.id ? { ...e, ...data } : e));
+      setSel(p => ({ ...p, ...data })); setView('detail');
+    } else {
+      setExs(p => [...p, { id: uid(), ...data, createdAt: nowISO() }]); setView('list');
+    }
+  };
+
+  const del = id => { setExs(p => p.filter(e => e.id !== id)); setView('list'); };
+
+  const grouped = useMemo(() => {
+    const f = filter.toLowerCase();
+    const list = exs.filter(e => !f || e.name.toLowerCase().includes(f) || e.muscleGroup.toLowerCase().includes(f));
+    return MUSCLES.reduce((g, m) => {
+      const items = list.filter(e => e.muscleGroup === m);
+      if (items.length) g[m] = items;
+      return g;
+    }, {});
+  }, [exs, filter]);
+
+  if (view === 'detail' && sel) {
+    const hist = wos
+      .filter(w => w.exercises.some(e => e.exerciseId === sel.id))
+      .sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 10)
+      .map(w => {
+        const ex = w.exercises.find(e => e.exerciseId === sel.id);
+        const vol = ex.sets.reduce((a, s) => a + (+s.weight || 0) * (+s.reps || 0), 0);
+        const maxW = ex.sets.reduce((a, s) => +s.weight > a ? +s.weight : a, 0);
+        return { date: w.date, sets: ex.sets, vol, maxW };
+      });
+    const bw = bestWeight(sel.id);
+    const lp = lastPerf(sel.id);
+    const chartData = [...hist].reverse().map(h => ({ d: fmtS(h.date), v: h.maxW }));
+    const now2 = Date.now();
+    const allWos = wos.filter(w => w.exercises.some(e => e.exerciseId === sel.id));
+    const fWeek = allWos.filter(w => now2 - new Date(w.date) <= 7 * 86400000).length;
+    const fMonth = allWos.filter(w => now2 - new Date(w.date) <= 30 * 86400000).length;
+    const goalPct = sel.goalWeight && bw > 0 ? Math.min(100, Math.round(bw / sel.goalWeight * 100)) : null;
+
+    return html`
+      <div style=${{ padding:16, paddingTop:24 }}>
+        <div style=${{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:16 }}>
+          <${BackBar} title=${sel.name} onBack=${() => setView('list')} />
+          <button onClick=${() => { setForm({ name:sel.name, muscleGroup:sel.muscleGroup, notes:sel.notes||'', bilateral:sel.bilateral||false, goalWeight:sel.goalWeight||'' }); setEditing(true); setView('form'); }} style=${{ background:C.card2, border:'1px solid '+C.border, borderRadius:10, padding:'6px 14px', color:C.text, cursor:'pointer', fontSize:13, fontWeight:600 }}>Modifier</button>
+        </div>
+        <div style=${{ ...card(C), marginBottom:12 }}>
+          <div style=${{ display:'flex', gap:6, flexWrap:'wrap', marginBottom:8 }}>
+            <span style=${tagS(C)}>${sel.muscleGroup}</span>
+            ${sel.bilateral ? html`<span style=${tagS(C, C.accent)}>D/G</span>` : null}
+            ${bw > 0 ? html`<span style=${tagS(C, C.amber)}>${bw} kg</span>` : null}
+          </div>
+          <div style=${{ display:'flex', gap:10, marginBottom:8 }}>
+            ${[[fWeek, 'sem.', C.green], [fMonth, 'mois', C.accent], [allWos.length, 'total', C.amber]].map(([val, lbl, col]) => html`
+              <div key=${lbl} style=${{ ...card(C), padding:'8px 12px', flex:1, textAlign:'center', background:C.card2 }}>
+                <div style=${{ fontWeight:700, fontSize:16, color:col }}>${val}x</div>
+                <div style=${{ fontSize:10, color:C.muted }}>${lbl}</div>
+              </div>
+            `)}
+          </div>
+          ${lp.length > 0 ? html`<div style=${{ color:C.muted, fontSize:13, marginBottom:4 }}>Dernière : ${lp.map(s => s.weight + '×' + s.reps).join(' / ')}</div>` : null}
+          ${sel.notes ? html`<div style=${{ color:C.muted, fontSize:13, fontStyle:'italic' }}>📝 ${sel.notes}</div>` : null}
+        </div>
+        ${goalPct !== null ? html`
+          <div style=${{ ...card(C), marginBottom:12, background:goalPct >= 100 ? C.green+'15' : C.aGlow, border:'1px solid '+(goalPct >= 100 ? C.green : C.accent)+'44' }}>
+            <div style=${{ display:'flex', justifyContent:'space-between', marginBottom:6 }}>
+              <span style=${{ fontSize:13, fontWeight:700 }}>🎯 Objectif : ${sel.goalWeight} kg</span>
+              <span style=${{ fontSize:13, fontWeight:700, color:goalPct >= 100 ? C.green : C.accent }}>${goalPct}%</span>
+            </div>
+            <div style=${{ height:8, background:C.card2, borderRadius:4, overflow:'hidden' }}>
+              <div style=${{ height:'100%', background:goalPct >= 100 ? C.green : C.accent, width:goalPct+'%', borderRadius:4 }}></div>
+            </div>
+            ${goalPct < 100 ? html`<div style=${{ fontSize:12, color:C.muted, marginTop:4 }}>Il te reste ${(sel.goalWeight - bw).toFixed(1)} kg</div>` : html`<div style=${{ fontSize:12, color:C.green, marginTop:4, fontWeight:700 }}>🏆 Objectif atteint !</div>`}
+          </div>
+        ` : null}
+        ${chartData.length > 1 ? html`
+          <div style=${{ ...card(C), marginBottom:12 }}>
+            <div style=${{ fontWeight:700, fontSize:13, marginBottom:8 }}>Charge max par séance</div>
+            <${SvgLine} data=${chartData} color=${C.accent} />
+          </div>
+        ` : null}
+        ${hist.length > 0 ? html`
+          <div>
+            <div style=${{ color:C.muted, fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase', marginBottom:8 }}>Historique</div>
+            ${hist.map((hh, i) => html`
+              <div key=${i} style=${{ ...card(C), marginBottom:8 }}>
+                <div style=${{ display:'flex', justifyContent:'space-between', marginBottom:6 }}>
+                  <div style=${{ fontSize:13, color:C.muted }}>${fmtDate(hh.date)}</div>
+                  <div style=${{ fontSize:13, color:C.amber, fontWeight:700 }}>${Math.round(hh.vol).toLocaleString('fr')} kg</div>
+                </div>
+                <div style=${{ display:'flex', gap:5, flexWrap:'wrap' }}>
+                  ${hh.sets.map((st, j) => html`<span key=${j} style=${chipS(C)}>${st.weight}×${st.reps}</span>`)}
+                </div>
+              </div>
+            `)}
+          </div>
+        ` : null}
+        <${ConfirmDel} onConfirm=${() => del(sel.id)} label="Supprimer l'exercice" />
+      </div>
+    `;
+  }
+
+  if (view === 'form') return html`
+    <div style=${{ padding:16, paddingTop:24 }}>
+      <${BackBar} title=${editing ? 'Modifier' : 'Nouvel exercice'} onBack=${() => setView(editing ? 'detail' : 'list')} />
+      <div style=${{ display:'flex', flexDirection:'column', gap:14, marginTop:16 }}>
+        <div>
+          <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:6, fontWeight:600 }}>Nom</label>
+          <input style=${inpS(C)} placeholder="Ex : Developpe couche..." value=${form.name} onInput=${e => setForm(f => ({ ...f, name: e.target.value }))} autoFocus />
+        </div>
+        <div>
+          <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:6, fontWeight:600 }}>Groupe musculaire</label>
+          <select value=${form.muscleGroup} onChange=${e => setForm(f => ({ ...f, muscleGroup: e.target.value }))} style=${{ ...inpS(C), cursor:'pointer' }}>
+            ${MUSCLES.map(m => html`<option key=${m}>${m}</option>`)}
+          </select>
+        </div>
+        <div>
+          <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:6, fontWeight:600 }}>Objectif de charge (kg)</label>
+          <input type="number" inputMode="decimal" style=${inpS(C)} placeholder="Ex : 100" value=${form.goalWeight} onInput=${e => setForm(f => ({ ...f, goalWeight: e.target.value }))} />
+        </div>
+        <div style=${{ display:'flex', alignItems:'center', gap:12 }}>
+          <input type="checkbox" id="bilat" checked=${form.bilateral} onChange=${e => setForm(f => ({ ...f, bilateral: e.target.checked }))} style=${{ width:18, height:18, cursor:'pointer' }} />
+          <label htmlFor="bilat" style=${{ color:C.text, fontSize:14, cursor:'pointer' }}>Exercice bilatéral (D/G)</label>
+        </div>
+        <div>
+          <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:6, fontWeight:600 }}>Note personnelle</label>
+          <textarea rows="3" style=${{ ...inpS(C), resize:'vertical', fontFamily:'inherit' }} placeholder="Conseil technique..." value=${form.notes} onInput=${e => setForm(f => ({ ...f, notes: e.target.value }))}></textarea>
+        </div>
+        <button style=${btnS(C)} onClick=${save} disabled=${!form.name.trim()}>${editing ? 'Enregistrer' : 'Créer'}</button>
+      </div>
+    </div>
+  `;
+
+  return html`
+    <div style=${{ padding:16, paddingTop:24 }}>
+      <div style=${{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:14 }}>
+        <h2 style=${{ margin:0, fontSize:18, fontWeight:800 }}>Exercices</h2>
+        <button style=${{ ...btnS(C), width:'auto', padding:'8px 16px', fontSize:14, borderRadius:10 }} onClick=${() => { setForm({ name:'', muscleGroup:'Pectoraux', notes:'', bilateral:false, goalWeight:'' }); setEditing(false); setView('form'); }}>+ Ajouter</button>
+      </div>
+      <input style=${{ ...inpS(C), marginBottom:14 }} placeholder="Rechercher..." value=${filter} onInput=${e => setFilter(e.target.value)} />
+      ${Object.entries(grouped).map(([group, items]) => html`
+        <div key=${group} style=${{ marginBottom:16 }}>
+          <div style=${{ color:C.muted, fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase', marginBottom:6 }}>${group}</div>
+          ${items.map(ex => {
+            const bw = bestWeight(ex.id);
+            const lp = lastPerf(ex.id);
+            return html`
+              <div key=${ex.id} style=${{ ...card(C), marginBottom:6, cursor:'pointer' }} onClick=${() => { setSel(ex); setView('detail'); }}>
+                <div style=${{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                  <div style=${{ flex:1, minWidth:0 }}>
+                    <div style=${{ fontWeight:700, fontSize:14 }}>${ex.name}</div>
+                    ${lp.length > 0 ? html`<div style=${{ color:C.muted, fontSize:12, marginTop:2 }}>${lp.map(s => s.weight + '×' + s.reps).join(' / ')}</div>` : null}
+                  </div>
+                  <div style=${{ display:'flex', alignItems:'center', gap:8, flexShrink:0 }}>
+                    ${ex.goalWeight && bw > 0 ? html`<span style=${tagS(C, +bw >= +ex.goalWeight ? C.green : C.accent)}>${Math.min(100, Math.round(bw / ex.goalWeight * 100))}%</span>` : null}
+                    ${bw > 0 ? html`<span style=${tagS(C, C.amber)}>${bw} kg</span>` : null}
+                    <span style=${{ color:C.muted, fontSize:20 }}>›</span>
+                  </div>
+                </div>
+              </div>
+            `;
+          })}
+        </div>
+      `)}
+      ${Object.keys(grouped).length === 0 ? html`<div style=${{ ...card(C), textAlign:'center', padding:32, color:C.muted }}>Aucun exercice trouvé.</div>` : null}
+    </div>
+  `;
+}
+
+// ─── PROGRESS ────────────────────────────────────────────────
+function ProgressTab({ wos, exs }) {
+  const C = useC();
+
+  const stats = useMemo(() => {
+    const now = Date.now();
+    const sorted = [...wos].sort((a, b) => new Date(a.date) - new Date(b.date));
+    const total = wos.length;
+    const level = getLevel(total);
+    const nextLv = LEVELS.find(l => l.min > level.min) || level;
+    const lvPct = total >= nextLv.min ? 100 : Math.round((total - level.min) / (nextLv.min - level.min) * 100);
+
+    let streak = 0;
+    const dSet = new Set(wos.map(w => w.date.split('T')[0]));
+    let dd = new Date();
+    for (let x = 0; x < 365; x++) {
+      const k = dd.toISOString().split('T')[0];
+      if (dSet.has(k)) { streak++; dd.setDate(dd.getDate() - 1); }
+      else if (streak > 0) break;
+      else dd.setDate(dd.getDate() - 1);
+    }
+
+    const days = [];
+    for (let i = 6; i >= 0; i--) {
+      const d2 = new Date(); d2.setDate(d2.getDate() - i);
+      const dk = d2.toISOString().split('T')[0];
+      days.push({ k: dk, label: ['D','L','M','M','J','V','S'][d2.getDay()], trained: dSet.has(dk), isToday: i === 0 });
+    }
+
+    const volByDate = sorted.slice(-10).map(w => ({
+      d: fmtS(w.date),
+      v: Math.round(w.exercises.reduce((a, ex) => a + ex.sets.reduce((b, s) => b + (+s.weight || 0) * (+s.reps || 0), 0), 0))
+    }));
+
+    const sortedMs = sorted.map(w => new Date(w.date).getTime());
+    const gaps = [];
+    for (let gi = 1; gi < sortedMs.length; gi++) gaps.push((sortedMs[gi] - sortedMs[gi-1]) / 86400000);
+    const avgGap = gaps.length ? Math.round(gaps.reduce((a, v) => a + v, 0) / gaps.length) : null;
+    const lastSess = sorted[sorted.length - 1];
+    const daysSince = lastSess ? Math.floor((now - new Date(lastSess.date)) / 86400000) : null;
+
+    const challenges = [];
+    exs.forEach(ex => {
+      const hist = wos.filter(w => w.exercises.some(e => e.exerciseId === ex.id)).sort((a, b) => new Date(b.date) - new Date(a.date));
+      if (!hist.length) return;
+      const bw = hist.reduce((m, w) => { const e = w.exercises.find(e => e.exerciseId === ex.id); return e ? e.sets.reduce((a, s) => +s.weight > a ? +s.weight : a, m) : m; }, 0);
+      if (!bw) return;
+      const last = hist[0].exercises.find(e => e.exerciseId === ex.id);
+      const lastW = last ? last.sets.reduce((a, s) => +s.weight > a ? +s.weight : a, 0) : 0;
+      const gap = bw - lastW;
+      if (gap > 0 && gap <= 5) challenges.push({ name: ex.name, gap, bw });
+    });
+
+    const prog = [];
+    exs.forEach(ex => {
+      const hist = wos.filter(w => w.exercises.some(e => e.exerciseId === ex.id)).sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 2);
+      if (hist.length < 2) return;
+      const cur = hist[0].exercises.find(e => e.exerciseId === ex.id).sets;
+      const prv = hist[1].exercises.find(e => e.exerciseId === ex.id).sets;
+      const curW = cur.reduce((a, s) => +s.weight > a ? +s.weight : a, 0);
+      const prvW = prv.reduce((a, s) => +s.weight > a ? +s.weight : a, 0);
+      const curR = cur.reduce((a, s) => a + (+s.reps || 0), 0);
+      const prvR = prv.reduce((a, s) => a + (+s.reps || 0), 0);
+      if (curW > prvW) prog.push({ name: ex.name, txt: '+' + (curW - prvW) + ' kg', col: C.green });
+      else if (curR > prvR) prog.push({ name: ex.name, txt: '+' + (curR - prvR) + ' reps', col: C.accent });
+    });
+
+    const recentRecs = [];
+    wos.filter(w => now - new Date(w.date) <= 7 * 86400000).forEach(w => {
+      w.exercises.forEach(ex => {
+        const allBest = wos
+          .filter(w2 => w2.id !== w.id && w2.exercises.some(e => e.exerciseId === ex.exerciseId))
+          .reduce((b, w2) => {
+            const e = w2.exercises.find(e => e.exerciseId === ex.exerciseId);
+            return e ? e.sets.reduce((a, s) => +s.weight > a ? +s.weight : a, b) : b;
+          }, 0);
+        const thisW = ex.sets.reduce((a, s) => +s.weight > a ? +s.weight : a, 0);
+        if (thisW > allBest && thisW > 0) recentRecs.push({ name: ex.exerciseName, weight: thisW, date: w.date });
+      });
+    });
+
+    return { level, nextLv, lvPct, total, streak, days, volByDate, avgGap, daysSince, challenges, prog, recentRecs };
+  }, [wos, exs]);
+
+  const phrases = ['Chaque répétition compte. Continue. 🔥', 'La régularité bat l\'intensité. 💪', 'Ton futur toi te remerciera. ⚡', 'La douleur est temporaire. La fierté est permanente. 🎯'];
+
+  return html`
+    <div style=${{ padding:16, paddingTop:24 }}>
+      <h2 style=${{ margin:'0 0 16px', fontSize:18, fontWeight:800 }}>Progression</h2>
+
+      <div style=${{ ...card(C), marginBottom:14, background:'linear-gradient(135deg,'+stats.level.col+'18,'+C.card+')' }}>
+        <div style=${{ display:'flex', alignItems:'center', gap:12, marginBottom:12 }}>
+          <div style=${{ fontSize:40, lineHeight:1 }}>${stats.level.icon}</div>
+          <div style=${{ flex:1 }}>
+            <div style=${{ fontSize:11, color:C.muted, fontWeight:700, textTransform:'uppercase' }}>Niveau</div>
+            <div style=${{ fontSize:22, fontWeight:800, color:stats.level.col }}>${stats.level.name}</div>
+            <div style=${{ fontSize:12, color:C.muted }}>${stats.total} séance${stats.total > 1 ? 's' : ''}</div>
+          </div>
+          ${stats.streak > 0 ? html`
+            <div style=${{ textAlign:'center', background:C.amber+'22', border:'1px solid '+C.amber+'44', borderRadius:12, padding:'8px 12px' }}>
+              <div style=${{ fontSize:20 }}>🔥</div>
+              <div style=${{ fontWeight:800, fontSize:18, color:C.amber, lineHeight:1 }}>${stats.streak}</div>
+              <div style=${{ fontSize:10, color:C.muted }}>jours</div>
+            </div>
+          ` : null}
+        </div>
+        ${stats.level.min < 9999 ? html`
+          <div>
+            <div style=${{ display:'flex', justifyContent:'space-between', marginBottom:4 }}>
+              <span style=${{ fontSize:11, color:C.muted }}>Vers ${stats.nextLv.name} ${stats.nextLv.icon}</span>
+              <span style=${{ fontSize:11, color:C.muted }}>${stats.total}/${stats.nextLv.min}</span>
+            </div>
+            <div style=${{ height:6, background:C.card2, borderRadius:3, overflow:'hidden' }}>
+              <div style=${{ height:'100%', background:stats.level.col, width:stats.lvPct+'%', borderRadius:3 }}></div>
+            </div>
+          </div>
+        ` : null}
+      </div>
+
+      <div style=${{ ...card(C), marginBottom:14, background:C.aGlow, border:'1px solid '+C.accent+'33', textAlign:'center', padding:'14px 16px' }}>
+        <div style=${{ fontSize:14, fontWeight:600, color:C.text, fontStyle:'italic' }}>${phrases[stats.total % phrases.length]}</div>
+      </div>
+
+      ${stats.total > 1 ? html`
+        <div style=${{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:10, marginBottom:14 }}>
+          <div style=${{ ...card(C), textAlign:'center', padding:12 }}>
+            <div style=${{ fontSize:22, fontWeight:800, color:C.accent }}>${stats.avgGap !== null ? stats.avgGap + 'j' : '—'}</div>
+            <div style=${{ fontSize:11, color:C.muted, marginTop:2 }}>Entre chaque séance</div>
+          </div>
+          <div style=${{ ...card(C), textAlign:'center', padding:12 }}>
+            <div style=${{ fontSize:22, fontWeight:800, color:stats.daysSince === 0 ? C.green : stats.daysSince <= 2 ? C.amber : C.red }}>${stats.daysSince !== null ? stats.daysSince + 'j' : '—'}</div>
+            <div style=${{ fontSize:11, color:C.muted, marginTop:2 }}>Depuis la dernière</div>
+          </div>
+        </div>
+      ` : null}
+
+      <div style=${{ ...card(C), marginBottom:14 }}>
+        <div style=${{ fontSize:12, color:C.muted, fontWeight:700, marginBottom:10 }}>ACTIVITÉ — 7 DERNIERS JOURS</div>
+        <div style=${{ display:'grid', gridTemplateColumns:'repeat(7,1fr)', gap:6 }}>
+          ${stats.days.map((d, i) => html`
+            <div key=${i} style=${{ textAlign:'center' }}>
+              <div style=${{ fontSize:10, color:d.isToday ? C.accent : C.muted, fontWeight:d.isToday ? 700 : 400, marginBottom:4 }}>${d.label}</div>
+              <div style=${{ width:'100%', paddingBottom:'100%', position:'relative', borderRadius:8, background:d.trained ? C.accent : C.card2, border:'1px solid '+(d.trained ? C.accent : d.isToday ? C.accent+'55' : C.border) }}>
+                ${d.trained ? html`<div style=${{ position:'absolute', top:'50%', left:'50%', transform:'translate(-50%,-50%)', fontSize:11, color:d.trained ? '#000' : C.muted }}>✓</div>` : null}
+              </div>
+            </div>
+          `)}
+        </div>
+      </div>
+
+      ${stats.challenges.length > 0 ? html`
+        <div style=${{ marginBottom:14 }}>
+          <div style=${{ color:C.muted, fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase', marginBottom:8 }}>🎯 Tu y es presque !</div>
+          ${stats.challenges.map((ch, i) => html`
+            <div key=${i} style=${{ ...card(C), marginBottom:6, display:'flex', alignItems:'center', justifyContent:'space-between', background:C.amber+'10', border:'1px solid '+C.amber+'33' }}>
+              <div>
+                <div style=${{ fontWeight:700, fontSize:14 }}>${ch.name}</div>
+                <div style=${{ fontSize:12, color:C.muted }}>Record : ${ch.bw} kg</div>
+              </div>
+              <div style=${{ textAlign:'right' }}>
+                <div style=${{ fontWeight:800, fontSize:16, color:C.amber }}>à ${ch.gap} kg</div>
+                <div style=${{ fontSize:11, color:C.muted }}>du record</div>
+              </div>
+            </div>
+          `)}
+        </div>
+      ` : null}
+
+      ${stats.recentRecs.length > 0 ? html`
+        <div style=${{ marginBottom:14 }}>
+          <div style=${{ color:C.muted, fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase', marginBottom:8 }}>🏆 Records cette semaine</div>
+          ${stats.recentRecs.map((r, i) => html`
+            <div key=${i} style=${{ ...card(C), marginBottom:6, display:'flex', justifyContent:'space-between', alignItems:'center', background:C.green+'10', border:'1px solid '+C.green+'33' }}>
+              <div>
+                <div style=${{ fontWeight:700, fontSize:14 }}>${r.name}</div>
+                <div style=${{ fontSize:12, color:C.muted }}>${fmtDate(r.date)}</div>
+              </div>
+              <span style=${tagS(C, C.green)}>${r.weight} kg 🔥</span>
+            </div>
+          `)}
+        </div>
+      ` : null}
+
+      ${stats.volByDate.length > 1 ? html`
+        <div style=${{ ...card(C), marginBottom:14 }}>
+          <div style=${{ fontWeight:700, fontSize:13, marginBottom:8 }}>Volume par séance</div>
+          <${SvgLine} data=${stats.volByDate} color=${C.accent} h=${140} />
+        </div>
+      ` : null}
+
+      ${stats.prog.length > 0 ? html`
+        <div>
+          <div style=${{ color:C.muted, fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase', marginBottom:8 }}>📈 En progression</div>
+          ${stats.prog.slice(0, 6).map((pp, i) => html`
+            <div key=${i} style=${{ ...card(C), marginBottom:6, display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+              <div style=${{ fontWeight:600, fontSize:14 }}>${pp.name}</div>
+              <span style=${tagS(C, pp.col)}>${pp.txt}</span>
+            </div>
+          `)}
+        </div>
+      ` : null}
+
+      ${wos.length === 0 ? html`
+        <div style=${{ ...card(C), textAlign:'center', padding:36, color:C.muted }}>
+          <div style=${{ fontSize:40, marginBottom:12 }}>📈</div>
+          <div style=${{ fontWeight:600, color:C.text }}>Aucune séance</div>
+        </div>
+      ` : null}
+    </div>
+  `;
+}
+
+// ─── WEIGHT ──────────────────────────────────────────────────
+function WeightTab({ wts, setWts, msrs, setMsrs }) {
+  const C = useC();
+  const [subTab, setSubTab] = useState('poids');
+  return html`
+    <div>
+      <div style=${{ display:'flex', borderBottom:'1px solid '+C.border, position:'sticky', top:0, background:C.bg, zIndex:10 }}>
+        ${[['poids','⚖️ Poids'],['mensuration','📏 Mensurations']].map(([id, lbl]) => html`
+          <button key=${id} onClick=${() => setSubTab(id)} style=${{ flex:1, padding:'14px 0', background:'none', border:'none', cursor:'pointer', color:subTab === id ? C.accent : C.muted, fontWeight:subTab === id ? 700 : 400, fontSize:14, borderBottom:subTab === id ? '2px solid '+C.accent : '2px solid transparent' }}>${lbl}</button>
+        `)}
+      </div>
+      ${subTab === 'poids' ? html`<${WeightSub} wts=${wts} setWts=${setWts} />` : null}
+      ${subTab === 'mensuration' ? html`<${MensSub} msrs=${msrs} setMsrs=${setMsrs} />` : null}
+    </div>
+  `;
+}
+
+function WeightSub({ wts, setWts }) {
+  const C = useC();
+  const [view, setView] = useState('main');
+  const [sel, setSel] = useState(null);
+  const [form, setForm] = useState({ weight: '', date: today(), note: '' });
+  const [preview, setPrev] = useState(null);
+  const [detPhoto, setDetPhoto] = useState(null);
+  const [goal, setGoal] = useState(null);
+  const [editGoal, setEG] = useState(false);
+  const [goalInput, setGI] = useState('');
+  const fileRef = useRef();
+
+  useEffect(() => { DB.get('rm:wgoal', null).then(v => { setGoal(v); setGI(v || ''); }); }, []);
+  useEffect(() => { DB.set('rm:wgoal', goal); }, [goal]);
+  useEffect(() => { setDetPhoto(null); if (sel && sel.hasPhoto) DB.get('rm:ph:' + sel.id, null).then(setDetPhoto); }, [sel]);
+
+  const addEntry = () => {
+    if (!form.weight) return;
+    const id = uid();
+    const entry = { id, date: form.date, weight: +form.weight, note: form.note, hasPhoto: !!preview, createdAt: nowISO() };
+    const p2 = preview ? DB.set('rm:ph:' + id, preview) : Promise.resolve();
+    p2.then(() => {
+      setWts(prev => [...prev, entry].sort((a, b) => a.date.localeCompare(b.date)));
+      setForm({ weight: '', date: today(), note: '' }); setPrev(null); setView('main');
+    });
+  };
+
+  const delEntry = id => {
+    setWts(p => p.filter(e => e.id !== id));
+    window.storage.delete('rm:ph:' + id).catch(() => {});
+    setView('main');
+  };
+
+  const sorted = [...wts].sort((a, b) => a.date.localeCompare(b.date));
+  const latest = sorted[sorted.length - 1];
+  const first = sorted[0];
+  const chartData = sorted.slice(-30).map(e => ({ d: fmtS(e.date), v: e.weight }));
+
+  const stats = useMemo(() => {
+    if (!sorted.length) return null;
+    const now = Date.now();
+    const s7 = sorted.filter(e => now - new Date(e.date) <= 7 * 86400000);
+    const s30 = sorted.filter(e => now - new Date(e.date) <= 30 * 86400000);
+    const d7 = s7.length >= 2 ? +(s7[s7.length-1].weight - s7[0].weight).toFixed(1) : null;
+    const d30 = s30.length >= 2 ? +(s30[s30.length-1].weight - s30[0].weight).toFixed(1) : null;
+    const weights = sorted.map(e => e.weight);
+    return { d7, d30, min: Math.min(...weights), max: Math.max(...weights) };
+  }, [wts]);
+
+  const dCol = d => d === null ? C.muted : d < 0 ? C.green : d > 0 ? C.red : C.muted;
+  const dStr = d => d === null ? '—' : d > 0 ? '+' + d + ' kg' : d + ' kg';
+
+  const goalProg = useMemo(() => {
+    if (!goal || !latest || !first) return null;
+    const start = first.weight, current = latest.weight, target = +goal, losing = target < start;
+    const total = Math.abs(start - target), done = Math.abs(start - current);
+    const pct = total > 0 ? Math.min(100, Math.round(done / total * 100)) : 0;
+    return { pct, remaining: Math.abs(current - target).toFixed(1), losing, achieved: losing ? current <= target : current >= target };
+  }, [goal, wts]);
+
+  if (view === 'detail' && sel) return html`
+    <div style=${{ padding:16, paddingTop:24 }}>
+      <div style=${{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:16 }}>
+        <${BackBar} title="Détail" onBack=${() => { setView('main'); setSel(null); }} />
+        <${ConfirmDel} onConfirm=${() => delEntry(sel.id)} label="Supprimer" />
+      </div>
+      <div style=${{ ...card(C), marginBottom:16 }}>
+        <div style=${{ fontSize:40, fontWeight:800, letterSpacing:-1 }}>${sel.weight} <span style=${{ fontSize:20, color:C.muted, fontWeight:400 }}>kg</span></div>
+        <div style=${{ color:C.muted, fontSize:14, marginTop:4 }}>${fmtDate(sel.date)}</div>
+        ${sel.note ? html`<div style=${{ marginTop:12, color:C.text, fontSize:14, fontStyle:'italic', padding:'10px', background:C.card2, borderRadius:10 }}>${sel.note}</div>` : null}
+      </div>
+      ${detPhoto ? html`<img src=${detPhoto} style=${{ width:'100%', borderRadius:16, objectFit:'cover', maxHeight:400 }} alt="" />` : null}
+    </div>
+  `;
+
+  if (view === 'add') return html`
+    <div style=${{ padding:16, paddingTop:24 }}>
+      <${BackBar} title="Nouvelle pesée" onBack=${() => setView('main')} />
+      <div style=${{ display:'flex', flexDirection:'column', gap:14, marginTop:16 }}>
+        <div>
+          <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:6, fontWeight:600 }}>Poids (kg)</label>
+          <input type="number" inputMode="decimal" step="0.1" style=${{ ...inpS(C), fontSize:28, fontWeight:800, textAlign:'center', padding:16 }} placeholder="72.5" value=${form.weight} onInput=${e => setForm(f => ({ ...f, weight: e.target.value }))} autoFocus />
+        </div>
+        <div>
+          <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:6, fontWeight:600 }}>Date</label>
+          <input type="date" style=${inpS(C)} value=${form.date} onChange=${e => setForm(f => ({ ...f, date: e.target.value }))} />
+        </div>
+        <div>
+          <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:6, fontWeight:600 }}>Note (optionnel)</label>
+          <input style=${inpS(C)} placeholder="Bonne forme..." value=${form.note} onInput=${e => setForm(f => ({ ...f, note: e.target.value }))} />
+        </div>
+        <div>
+          <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:6, fontWeight:600 }}>Photo (optionnel)</label>
+          <input type="file" accept="image/*" ref=${fileRef} style=${{ display:'none' }} onChange=${e => {
+            const f = e.target.files[0]; if (!f) return;
+            const r = new FileReader(); r.onload = ev => setPrev(ev.target.result); r.readAsDataURL(f);
+          }} />
+          ${preview ? html`
+            <div style=${{ position:'relative' }}>
+              <img src=${preview} style=${{ width:'100%', borderRadius:14, maxHeight:220, objectFit:'cover' }} alt="" />
+              <button onClick=${() => setPrev(null)} style=${{ position:'absolute', top:8, right:8, background:'rgba(0,0,0,.7)', border:'none', borderRadius:16, padding:'4px 10px', color:'white', cursor:'pointer', fontSize:12 }}>✕</button>
+            </div>
+          ` : html`<button onClick=${() => fileRef.current && fileRef.current.click()} style=${{ ...btnS(C, C.card2, C.muted), border:'1px dashed '+C.border }}>📷 Ajouter une photo</button>`}
+        </div>
+        <button style=${btnS(C)} onClick=${addEntry} disabled=${!form.weight}>Enregistrer</button>
+      </div>
+    </div>
+  `;
+
+  return html`
+    <div style=${{ padding:16, paddingTop:16 }}>
+      <div style=${{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:16 }}>
+        <h2 style=${{ margin:0, fontSize:18, fontWeight:800 }}>Poids</h2>
+        <button style=${{ ...btnS(C), width:'auto', padding:'8px 18px', fontSize:14, borderRadius:10 }} onClick=${() => setView('add')}>+ Ajouter</button>
+      </div>
+
+      ${!editGoal && goal && goalProg ? html`
+        <div style=${{ ...card(C), marginBottom:14, background:goalProg.achieved ? C.green+'15' : C.aGlow, border:'1px solid '+(goalProg.achieved ? C.green : C.accent)+'44' }}>
+          <div style=${{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:8 }}>
+            <div style=${{ fontSize:12, color:C.muted, fontWeight:700, textTransform:'uppercase' }}>🎯 Objectif poids</div>
+            <button onClick=${() => { setEG(true); setGI(goal || ''); }} style=${{ background:'none', border:'none', color:C.muted, cursor:'pointer', fontSize:12 }}>Modifier</button>
+          </div>
+          ${goalProg.achieved ? html`
+            <div style=${{ textAlign:'center', padding:'8px 0' }}>
+              <div style=${{ fontSize:32, marginBottom:4 }}>🏆</div>
+              <div style=${{ fontWeight:800, fontSize:16, color:C.green }}>Objectif atteint !</div>
+            </div>
+          ` : html`
+            <div>
+              <div style=${{ display:'flex', justifyContent:'space-between', marginBottom:6 }}>
+                <span style=${{ fontSize:14, fontWeight:700 }}>${latest ? latest.weight + ' kg' : '-'} → <span style=${{ color:C.accent }}>${goal} kg</span></span>
+                <span style=${{ fontSize:14, fontWeight:700, color:C.accent }}>${goalProg.pct}%</span>
+              </div>
+              <div style=${{ height:8, background:C.card2, borderRadius:4, overflow:'hidden', marginBottom:6 }}>
+                <div style=${{ height:'100%', background:'linear-gradient(90deg,'+C.accent+','+C.green+')', width:goalProg.pct+'%', borderRadius:4 }}></div>
+              </div>
+              <div style=${{ fontSize:12, color:C.muted }}>Il te reste <span style=${{ fontWeight:700, color:C.text }}>${goalProg.remaining} kg</span> à ${goalProg.losing ? 'perdre' : 'prendre'}</div>
+            </div>
+          `}
+        </div>
+      ` : null}
+
+      ${editGoal || (!goal && latest) ? html`
+        <div style=${{ ...card(C), marginBottom:14 }}>
+          <div style=${{ fontSize:13, color:C.muted, fontWeight:600, marginBottom:8 }}>${goal ? "Modifier l'objectif" : 'Définir un objectif'}</div>
+          <div style=${{ display:'flex', gap:8 }}>
+            <input type="number" inputMode="decimal" step="0.1" placeholder="Ex : 75" value=${goalInput} onInput=${e => setGI(e.target.value)} style=${{ ...inpS(C), flex:1, padding:'8px 12px', fontSize:15 }} autoFocus />
+            <button onClick=${() => { if (goalInput) { setGoal(+goalInput); setEG(false); } }} style=${{ ...btnS(C), width:'auto', padding:'8px 16px', fontSize:14, borderRadius:10 }}>OK</button>
+            ${goal ? html`<button onClick=${() => { setGoal(null); setEG(false); }} style=${{ background:'none', border:'1px solid '+C.border, borderRadius:10, padding:'8px 12px', color:C.muted, cursor:'pointer', fontSize:13 }}>✕</button>` : null}
+          </div>
+        </div>
+      ` : null}
+
+      ${latest ? html`
+        <div style=${{ ...card(C), marginBottom:16, padding:20 }}>
+          <div style=${{ fontSize:11, color:C.muted, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase', marginBottom:6 }}>Poids actuel</div>
+          <div style=${{ fontSize:44, fontWeight:800, letterSpacing:-2, lineHeight:1 }}>${latest.weight}<span style=${{ fontSize:22, color:C.muted, fontWeight:400 }}> kg</span></div>
+          <div style=${{ color:C.muted, fontSize:13, marginTop:4 }}>${fmtDate(latest.date)}</div>
+          ${stats ? html`
+            <div style=${{ display:'grid', gridTemplateColumns:'1fr 1fr 1fr 1fr', gap:6, marginTop:16, padding:'12px 0 0', borderTop:'1px solid '+C.border }}>
+              ${[['7j', dStr(stats.d7), dCol(stats.d7)], ['30j', dStr(stats.d30), dCol(stats.d30)], ['Min', stats.min+' kg', C.green], ['Max', stats.max+' kg', C.red]].map(([lbl, val, col]) => html`
+                <div key=${lbl} style=${{ textAlign:'center' }}>
+                  <div style=${{ fontSize:13, fontWeight:700, color:col }}>${val}</div>
+                  <div style=${{ fontSize:10, color:C.muted, marginTop:2 }}>${lbl}</div>
+                </div>
+              `)}
+            </div>
+          ` : null}
+        </div>
+      ` : null}
+
+      ${chartData.length > 1 ? html`
+        <div style=${{ ...card(C), marginBottom:16 }}>
+          <div style=${{ fontWeight:700, fontSize:13, marginBottom:8 }}>Évolution du poids</div>
+          <${SvgLine} data=${chartData} color=${C.accent} h=${150} />
+        </div>
+      ` : null}
+
+      ${sorted.length > 0 ? html`
+        <div>
+          <div style=${{ color:C.muted, fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase', marginBottom:8 }}>Historique</div>
+          ${[...sorted].reverse().map(entry => html`
+            <div key=${entry.id} style=${{ ...card(C), marginBottom:6, cursor:'pointer', display:'flex', alignItems:'center', gap:12 }} onClick=${() => { setSel(entry); setView('detail'); }}>
+              ${entry.hasPhoto ? html`<${PhotoThumb} id=${entry.id} />` : null}
+              <div style=${{ flex:1, minWidth:0 }}>
+                <div style=${{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                  <div style=${{ fontWeight:700, fontSize:15 }}>${entry.weight} kg</div>
+                  <div style=${{ color:C.muted, fontSize:12 }}>${fmtDate(entry.date)}</div>
+                </div>
+                ${entry.note ? html`<div style=${{ color:C.muted, fontSize:12, marginTop:2, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>${entry.note}</div>` : null}
+              </div>
+              <span style=${{ color:C.muted, fontSize:20 }}>›</span>
+            </div>
+          `)}
+        </div>
+      ` : html`
+        <div style=${{ ...card(C), textAlign:'center', padding:36, color:C.muted }}>
+          <div style=${{ fontSize:40, marginBottom:12 }}>⚖️</div>
+          <div style=${{ fontWeight:600, color:C.text, marginBottom:4 }}>Aucune pesée</div>
+        </div>
+      `}
+    </div>
+  `;
+}
+
+function MensSub({ msrs, setMsrs }) {
+  const C = useC();
+  const [view, setView] = useState('main');
+  const [sel, setSel] = useState(null);
+  const [chartKey, setChartKey] = useState(MEASURES[0].key);
+  const emptyForm = () => { const f = { date: today() }; MEASURES.forEach(m => f[m.key] = ''); return f; };
+  const [form, setForm] = useState(emptyForm());
+
+  const save = () => {
+    const hasData = MEASURES.some(m => form[m.key] !== '');
+    if (!hasData) return;
+    const entry = { id: uid(), date: form.date, createdAt: nowISO() };
+    MEASURES.forEach(m => { if (form[m.key] !== '') entry[m.key] = +form[m.key]; });
+    setMsrs(p => [...p, entry].sort((a, b) => a.date.localeCompare(b.date)));
+    setForm(emptyForm()); setView('main');
+  };
+
+  const del = id => { setMsrs(p => p.filter(e => e.id !== id)); setView('main'); };
+
+  const sorted = [...msrs].sort((a, b) => a.date.localeCompare(b.date));
+  const latest = sorted[sorted.length - 1];
+  const prev = sorted.length >= 2 ? sorted[sorted.length - 2] : null;
+  const diff = key => {
+    if (!latest || !prev || latest[key] == null || prev[key] == null) return null;
+    return +(latest[key] - prev[key]).toFixed(1);
+  };
+  const chartData = sorted.filter(e => e[chartKey] != null).map(e => ({ d: fmtS(e.date), v: e[chartKey] }));
+  const chartM = MEASURES.find(m => m.key === chartKey);
+
+  if (view === 'detail' && sel) return html`
+    <div style=${{ padding:16, paddingTop:24 }}>
+      <div style=${{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:16 }}>
+        <${BackBar} title="Mensurations" onBack=${() => { setView('main'); setSel(null); }} />
+        <${ConfirmDel} onConfirm=${() => del(sel.id)} label="Supprimer" />
+      </div>
+      <div style=${{ ...card(C), marginBottom:8, padding:'10px 14px', background:C.card2 }}>
+        <div style=${{ color:C.muted, fontSize:13 }}>${fmtDate(sel.date)}</div>
+      </div>
+      ${MEASURES.map(m => sel[m.key] != null ? html`
+        <div key=${m.key} style=${{ ...card(C), marginBottom:6, display:'flex', justifyContent:'space-between', alignItems:'center', padding:'12px 16px' }}>
+          <div style=${{ fontSize:14, color:C.muted }}>${m.label}</div>
+          <div style=${{ fontWeight:700, fontSize:16 }}>${sel[m.key]} <span style=${{ fontSize:12, color:C.muted }}>cm</span></div>
+        </div>
+      ` : null)}
+    </div>
+  `;
+
+  if (view === 'add') return html`
+    <div style=${{ padding:16, paddingTop:24 }}>
+      <${BackBar} title="Nouvelles mensurations" onBack=${() => setView('main')} />
+      <div style=${{ display:'flex', flexDirection:'column', gap:10, marginTop:16 }}>
+        <div>
+          <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:6, fontWeight:600 }}>Date</label>
+          <input type="date" style=${inpS(C)} value=${form.date} onChange=${e => setForm(f => ({ ...f, date: e.target.value }))} />
+        </div>
+        <div style=${{ color:C.muted, fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase', margin:'6px 0 4px' }}>Remplis uniquement ce que tu as mesuré</div>
+        ${MEASURES.map(m => html`
+          <div key=${m.key} style=${{ display:'flex', alignItems:'center', gap:10 }}>
+            <label style=${{ flex:1, fontSize:13, color:C.text }}>${m.label}</label>
+            <div style=${{ display:'flex', alignItems:'center', gap:6, width:120 }}>
+              <input type="number" inputMode="decimal" step="0.1" placeholder="—" value=${form[m.key]} onInput=${e => { const v = e.target.value; setForm(f => { const nf = { ...f }; nf[m.key] = v; return nf; }); }} style=${{ ...inpS(C), width:80, padding:'8px 10px', fontSize:14, textAlign:'center' }} />
+              <span style=${{ color:C.muted, fontSize:12, width:20 }}>cm</span>
+            </div>
+          </div>
+        `)}
+        <button style=${{ ...btnS(C), marginTop:8 }} onClick=${save}>Enregistrer</button>
+      </div>
+    </div>
+  `;
+
+  return html`
+    <div style=${{ padding:16, paddingTop:16 }}>
+      <div style=${{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:16 }}>
+        <h2 style=${{ margin:0, fontSize:18, fontWeight:800 }}>Mensurations</h2>
+        <button style=${{ ...btnS(C), width:'auto', padding:'8px 18px', fontSize:14, borderRadius:10 }} onClick=${() => setView('add')}>+ Ajouter</button>
+      </div>
+
+      ${latest ? html`
+        <div style=${{ ...card(C), marginBottom:14 }}>
+          <div style=${{ fontSize:11, color:C.muted, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase', marginBottom:10 }}>Dernières — ${fmtDate(latest.date)}</div>
+          ${MEASURES.map(m => {
+            if (latest[m.key] == null) return null;
+            const d = diff(m.key);
+            return html`
+              <div key=${m.key} style=${{ display:'flex', justifyContent:'space-between', alignItems:'center', padding:'7px 0', borderBottom:'1px solid '+C.border }}>
+                <div style=${{ fontSize:13, color:C.muted, flex:1 }}>${m.label}</div>
+                <div style=${{ display:'flex', alignItems:'center', gap:10 }}>
+                  ${d !== null && d !== 0 ? html`<span style=${{ fontSize:11, fontWeight:700, color:d < 0 ? C.green : C.red }}>${d > 0 ? '+' : ''}${d} cm</span>` : null}
+                  <div style=${{ fontWeight:700, fontSize:15, minWidth:52, textAlign:'right' }}>${latest[m.key]} <span style=${{ fontSize:11, color:C.muted }}>cm</span></div>
+                </div>
+              </div>
+            `;
+          })}
+        </div>
+      ` : null}
+
+      ${sorted.length > 1 ? html`
+        <div style=${{ ...card(C), marginBottom:14 }}>
+          <div style=${{ fontWeight:700, fontSize:13, marginBottom:10 }}>Courbe — ${chartM ? chartM.label : ''}</div>
+          <div style=${{ display:'flex', gap:5, flexWrap:'wrap', marginBottom:10 }}>
+            ${MEASURES.filter(m => sorted.some(e => e[m.key] != null)).map(m => html`
+              <button key=${m.key} onClick=${() => setChartKey(m.key)} style=${{ background:chartKey === m.key ? C.aGlow : 'none', border:'1px solid '+(chartKey === m.key ? C.accent : C.border), borderRadius:20, padding:'3px 10px', color:chartKey === m.key ? C.accent : C.muted, cursor:'pointer', fontSize:11, fontWeight:600 }}>${m.label.split(' ')[0]}</button>
+            `)}
+          </div>
+          ${chartData.length > 1 ? html`<${SvgLine} data=${chartData} color=${C.accent} h=${140} />` : html`<div style=${{ textAlign:'center', color:C.muted, fontSize:13, padding:'20px 0' }}>Pas assez de données.</div>`}
+        </div>
+      ` : null}
+
+      ${sorted.length > 0 ? html`
+        <div>
+          <div style=${{ color:C.muted, fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:'uppercase', marginBottom:8 }}>Historique</div>
+          ${[...sorted].reverse().map(entry => {
+            const count = MEASURES.filter(m => entry[m.key] != null).length;
+            return html`
+              <div key=${entry.id} style=${{ ...card(C), marginBottom:6, cursor:'pointer', display:'flex', alignItems:'center', justifyContent:'space-between' }} onClick=${() => { setSel(entry); setView('detail'); }}>
+                <div>
+                  <div style=${{ fontWeight:700, fontSize:14 }}>${fmtDate(entry.date)}</div>
+                  <div style=${{ color:C.muted, fontSize:12, marginTop:2 }}>${count} mesure${count > 1 ? 's' : ''}</div>
+                </div>
+                <span style=${{ color:C.muted, fontSize:20 }}>›</span>
+              </div>
+            `;
+          })}
+        </div>
+      ` : html`
+        <div style=${{ ...card(C), textAlign:'center', padding:36, color:C.muted }}>
+          <div style=${{ fontSize:40, marginBottom:12 }}>📏</div>
+          <div style=${{ fontWeight:600, color:C.text, marginBottom:4 }}>Aucune mensuration</div>
+        </div>
+      `}
+    </div>
+  `;
+}
+
+// ─── COACHING ────────────────────────────────────────────────
+function CoachingTab({ clientName, setClientName, clientId, syncSt, exs, wos, tpls, wts, msrs }) {
+  const C = useC();
+  const [nameInput, setNameInput] = useState(clientName);
+  const [manual, setManual] = useState(null);
+  const [errMsg, setErrMsg] = useState('');
+  useEffect(() => { setNameInput(clientName); }, [clientName]);
+
+  const statusInfo = {
+    idle: { c: C.muted, t: 'En attente' },
+    pending: { c: C.amber, t: 'Synchronisation...' },
+    ok: { c: C.green, t: 'Synchronisé ✓' },
+    err: { c: C.red, t: 'Erreur de synchro' }
+  }[syncSt] || { c: C.muted, t: '—' };
+
+  const doManual = async () => {
+    if (!clientName.trim()) return;
+    setManual('pending');
+    const r = await Cloud.push(clientId, clientName.trim(), { exs, wos, tpls, wts, msrs });
+    setErrMsg(r.ok ? '' : (r.err || 'inconnue'));
+    setManual(r.ok ? 'ok' : 'err');
+  };
+
+  return html`
+    <div style=${{ padding:16, paddingTop:24 }}>
+      <h2 style=${{ margin:'0 0 4px', fontSize:18, fontWeight:800 }}>Coaching</h2>
+      <p style=${{ margin:'0 0 16px', color:C.muted, fontSize:13 }}>Partage automatiquement tes séances avec ton coach.</p>
+
+      <div style=${{ ...card(C), marginBottom:14 }}>
+        <label style=${{ display:'block', color:C.muted, fontSize:13, marginBottom:6, fontWeight:600 }}>Ton prénom (visible par le coach)</label>
+        <div style=${{ display:'flex', gap:8 }}>
+          <input style=${{ ...inpS(C), flex:1 }} placeholder="Ex : Marie D." value=${nameInput} onInput=${e => setNameInput(e.target.value)} />
+          <button onClick=${() => setClientName(nameInput.trim())} disabled=${!nameInput.trim() || nameInput.trim() === clientName} style=${{ ...btnS(C), width:'auto', padding:'10px 16px', fontSize:14, borderRadius:10, opacity:(!nameInput.trim() || nameInput.trim() === clientName) ? 0.5 : 1 }}>OK</button>
+        </div>
+      </div>
+
+      ${clientName ? html`
+        <div style=${{ ...card(C), marginBottom:14, display:'flex', alignItems:'center', justifyContent:'space-between' }}>
+          <div>
+            <div style=${{ fontSize:13, color:C.muted }}>État</div>
+            <div style=${{ fontWeight:700, fontSize:15, color:statusInfo.c }}>${manual === 'pending' ? 'Synchronisation...' : statusInfo.t}</div>
+          </div>
+          <button onClick=${doManual} style=${{ ...btnS(C, C.card2, C.accent), width:'auto', padding:'9px 16px', fontSize:13, borderRadius:10, border:'1px solid '+C.accent+'44' }}>🔄 Synchroniser</button>
+        </div>
+        ${(manual === 'err' || syncSt === 'err') ? html`
+          <div style=${{ ...card(C), marginBottom:14, background:C.red+'15', border:'1px solid '+C.red+'44', fontSize:13, color:C.text }}>
+            <div style=${{ fontWeight:700, marginBottom:6 }}>La synchronisation a échoué.</div>
+            ${errMsg ? html`<div style=${{ fontSize:11, color:C.muted, fontFamily:'monospace', wordBreak:'break-all', background:C.card2, borderRadius:8, padding:'8px 10px' }}>${errMsg}</div>` : html`<div style=${{ fontSize:12, color:C.muted }}>Touche « Synchroniser » pour afficher le détail.</div>`}
+          </div>
+        ` : null}
+      ` : html`
+        <div style=${{ ...card(C), marginBottom:14, background:C.aGlow, border:'1px solid '+C.accent+'33', fontSize:13, color:C.text }}>Entre ton prénom ci-dessus pour activer le partage avec ton coach.</div>
+      `}
+
+      <div style=${{ ...card(C) }}>
+        <div style=${{ fontSize:12, color:C.muted, fontWeight:700, marginBottom:10, textTransform:'uppercase', letterSpacing:1 }}>Ce qui est partagé</div>
+        <div style=${{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:8 }}>
+          ${[['Séances', wos.length], ['Exercices', exs.length], ['Pesées', wts.length], ['Mensurations', msrs.length]].map(([l, n]) => html`
+            <div key=${l} style=${{ background:C.card2, borderRadius:10, padding:'10px 12px', display:'flex', justifyContent:'space-between' }}>
+              <span style=${{ fontSize:13, color:C.muted }}>${l}</span>
+              <span style=${{ fontSize:13, fontWeight:700 }}>${n}</span>
+            </div>
+          `)}
+        </div>
+        <div style=${{ fontSize:11, color:C.muted, marginTop:10 }}>Tes photos restent privées sur ton téléphone et ne sont pas partagées.</div>
+      </div>
+    </div>
+  `;
+}
+
+// ─── MOUNT ───────────────────────────────────────────────────
+ReactDOM.createRoot(document.getElementById('root')).render(html`<${RepMemo} />`);
+</script>
+</body>
+</html>
